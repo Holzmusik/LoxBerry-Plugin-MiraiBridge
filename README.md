@@ -43,6 +43,27 @@ Loxone-Audioserver-Hardware noch nicht getestet (keine Testhardware
 verfügbar) — sollte nach aktuellem Kenntnisstand identisch funktionieren,
 ist aber noch nicht bestätigt.
 
+## Zeitsynchronisation fürs Panel
+
+Optional kann die Bridge dem Panel die aktuelle Uhrzeit per MQTT liefern —
+unabhängig davon, ob/wie SNTP auf dem Panel erreichbar ist, und ohne dafür
+ein eigenes Loxone-Programmobjekt bauen zu müssen. Config pro Panel
+(`time_sync` in `config/bridge.json`):
+
+```json
+"time_sync": { "enabled": true, "source": "system", "topic": "miraipanel/time" }
+```
+
+`source: "system"` nutzt die Systemuhr des LoxBerry selbst (`new Date()`,
+alle 30s als ISO-8601-UTC, z.B. `"2026-12-02T13:35:07.123Z"` publiziert).
+`source: "loxone"` ist als Wert vorgesehen, aber noch nicht implementiert —
+die Bridge loggt dann nur eine Warnung und publiziert nichts.
+
+**Wichtig:** `topic` ist ein frei wählbarer String, den Bridge und Panel
+nicht automatisch abgleichen — derselbe Wert muss zusätzlich 1:1 in der
+Panel-eigenen Weboberfläche unter „Zeitsynchronisation" → „Zeit-Sync-Topic
+(MQTT)" eingetragen werden, sonst hört das Panel nie zu.
+
 ## Lizenz / Drittanbieter-Bibliotheken
 
 Dieses Projekt steht unter der [MIT-Lizenz](LICENSE). Verwendete

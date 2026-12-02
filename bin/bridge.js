@@ -130,7 +130,23 @@ function loadMqttConn() {
 //         "<uuid>": { "type": "AudioZoneV2",        "widget": "content_Audio_small" },
 //         "<uuid>": { "type": "LightControllerV2",  "widget": "content_light"  }
 //       },
-//       "topic_prefix": "loxone/"     // Prefix der Loxone-MQTT-Topics
+//       "topic_prefix": "loxone/",    // Prefix der Loxone-MQTT-Topics
+//       "time_sync": {                // optional (2026-12-02) — siehe setupTimeSync()
+//         "enabled": true,
+//         "source": "system",         // "system" = LoxBerry-Systemuhr (new Date()).
+//                                     // "loxone" ist als Wert erlaubt, aber NICHT
+//                                     // implementiert — wird nur geloggt und übersprungen.
+//         "topic": "miraipanel/time"  // absolutes Topic, Payload = ISO-8601-UTC
+//                                     // (new Date().toISOString(), z.B.
+//                                     // "2026-12-02T13:35:07.123Z").
+//                                     // WICHTIG: dieser exakte String muss 1:1 in der
+//                                     // Panel-eigenen Weboberfläche unter "Zeitsynchro-
+//                                     // nisation" → "Zeit-Sync-Topic (MQTT)" eingetragen
+//                                     // werden (Topic_TimeSync/t_time_sync in der
+//                                     // MiraiPanel-LCD-Firmware) — Bridge und Panel finden
+//                                     // sich sonst nicht automatisch, das Topic wird hier
+//                                     // nur publiziert, nie an die Firmware gemeldet.
+//       }
 //     }
 //   ]
 // }
@@ -305,6 +321,48 @@ function buildCommandAllowlist(cfg, loxStructure) {
 // alle 10 Minuten neu abfragen reicht, hält aber die retained MQTT-Kopie
 // aktuell falls sich doch mal was ändert, ohne die Box unnötig zu pollen.
 const FAVORITES_REFRESH_MS = 10 * 60 * 1000;
+
+// ── Zeitsynchronisation fürs Panel (2026-12-02) ────────────
+// Siehe "time_sync" im bridge.json-Schema-Kommentar oben. Gibt der
+// MiraiPanel-LCD-Firmware eine Zeitquelle unabhängig von SNTP — für Panels
+// ohne direkten Internetzugriff, oder einfach als zweite, von Loxone
+// unabhängige Quelle (date/time/weekday/year mussten bisher über eigene
+// Loxone-Programmobjekte gebaut werden, nur um die Uhr am Panel anzuzeigen).
+// Bewusst NICHT retained (anders als die meisten anderen Publishes dieser
+// Bridge): ein lange zurückliegender, retained hängengebliebener Zeitstempel
+// nach einem Bridge-Ausfall wäre aktiv irreführend (falsche Uhrzeit wirkt
+// schlimmer als gar keine Topic-Nachricht) — die Firmware fällt in dem Fall
+// einfach auf SNTP/die letzte per settimeofday() gesetzte Zeit zurück.
+const TIME_SYNC_INTERVAL_MS = 30 * 1000;
+
+function setupTimeSync(cfg, mqttClient) {
+  for (const panel of cfg.panels || []) {
+    const ts = panel.time_sync;
+    if (!ts || !ts.enabled || !ts.topic) continue;
+
+    if (ts.source !== 'system') {
+      // "loxone" ist im Schema als zukünftige Option vorgesehen (Zeit vom
+      // Miniserver statt vom LoxBerry-System), aber noch nicht gebaut —
+      // klare Meldung statt stillem Nichtstun, damit eine Fehlkonfiguration
+      // nicht unbemerkt bleibt.
+      console.warn(`[time_sync] Panel "${panel.name}": source "${ts.source}" ist nicht implementiert (nur "system") — übersprungen`);
+      continue;
+    }
+
+    const publish = () => {
+      if (!mqttClient.connected) return;
+      mqttClient.publish(ts.topic, new Date().toISOString(), { qos: 0, retain: false });
+    };
+
+    console.log(`[time_sync] Panel "${panel.name}": System-Uhrzeit → ${ts.topic} (alle ${TIME_SYNC_INTERVAL_MS / 1000}s)`);
+    // Sofort einmal bei jedem (Re-)Connect, damit das Panel nicht bis zu
+    // TIME_SYNC_INTERVAL_MS auf die erste Nachricht nach einem Bridge-
+    // Neustart warten muss — gleiches Muster wie subscribeLoxCmd() weiter
+    // unten in main().
+    mqttClient.on('connect', publish);
+    setInterval(publish, TIME_SYNC_INTERVAL_MS);
+  }
+}
 
 function setupAudioZones(cfg, mqttClient) {
   const zones = []; // { topicBase, host, httpPort, zoneNum, panelName, getCtrl }
@@ -681,6 +739,11 @@ async function main() {
   // bei Bedarf eigene 'connect'/'message'-Listener auf mqttClient, no-op
   // falls kein Panel audioserver_host/audioserver_zone konfiguriert hat.
   setupAudioZones(cfg, mqttClient);
+
+  // Zeitsynchronisation fürs Panel — ebenfalls unabhängig von der Loxone-
+  // Struktur, registriert bei Bedarf einen eigenen periodischen Publish,
+  // no-op falls kein Panel "time_sync" konfiguriert hat. Siehe setupTimeSync().
+  setupTimeSync(cfg, mqttClient);
 
   // Abo (neu) setzen bei jedem (Re-)Connect — clean:true, Session-State geht
   // beim Reconnect verloren. Siehe subscribeLoxCmd() weiter oben.

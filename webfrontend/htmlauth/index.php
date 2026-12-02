@@ -478,19 +478,41 @@ body.theme-glass-disabled .mp-app {
         Gilt für alle Panels (Miniserver-weit). Nur Status-Bausteine (InfoOnlyAnalog/-Digital/-Text) — tippen zum Filtern.
       </div>
       <div class="row">
-        <div class="field"><label>Zeit</label><input type="text" list="status-read-datalist" data-field="time_uuid" class="global-field"></div>
-        <div class="field"><label>Datum</label><input type="text" list="status-read-datalist" data-field="date_uuid" class="global-field"></div>
-      </div>
-      <div class="row">
-        <div class="field"><label>Wochentag</label><input type="text" list="status-read-datalist" data-field="dow_uuid" class="global-field"></div>
-        <div class="field"><label>Jahr</label><input type="text" list="status-read-datalist" data-field="year_uuid" class="global-field"></div>
-      </div>
-      <div class="row">
+        <div class="field">
+          <label title="Statusbaustein, der die aktuelle Zeit als Loxone-Epoch-Zahl (Sekunden seit 2009-01-01) liefert — nicht als lesbarer Zeit-/Datumsstring. Dient nur als Rückfallebene: primär stellt das Panel seine Uhr selbst per SNTP und/oder dem Zeit-Sync-Topic unten.">Zeit (Loxone-Backup, Epoch)</label>
+          <input type="text" list="status-read-datalist" data-field="time_backup_uuid" class="global-field">
+        </div>
         <div class="field"><label>Außentemperatur</label><input type="text" list="status-read-datalist" data-field="outside_temp_uuid" class="global-field"></div>
+      </div>
+      <div class="row">
         <div class="field"><label>Außenfeuchtigkeit</label><input type="text" list="status-read-datalist" data-field="outside_humidity_uuid" class="global-field"></div>
       </div>
       <div class="btn-group">
         <button class="btn btn-secondary btn-sm" onclick="loadAllControlsDatalist(true)">Loxone-Suche aktualisieren</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Zeitsynchronisation (Bridge → Panel)</div>
+      <div style="font-size:12px;color:var(--txt2);margin-bottom:14px;">
+        Gilt für alle Panels. Lässt die Bridge die LoxBerry-Systemzeit periodisch auf ein MQTT-Topic
+        publishen — das Panel nutzt es zusätzlich zu SNTP als Zeitquelle (siehe Panel-eigene
+        Web-UI, Abschnitt "Zeitsynchronisation" → dort denselben Topic-Namen eintragen).
+      </div>
+      <div class="row">
+        <div class="field"><label>Aktiv</label><input type="checkbox" id="ts-enabled"></div>
+        <div class="field">
+          <label>Quelle</label>
+          <select id="ts-source">
+            <option value="system">LoxBerry-Systemzeit</option>
+            <option value="loxone">Loxone (noch nicht implementiert)</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label title="Absolutes MQTT-Topic, z.B. miraipanel/time — muss identisch im Panel-Web-UI eingetragen werden.">MQTT-Topic</label>
+          <input type="text" id="ts-topic" placeholder="miraipanel/time">
+        </div>
       </div>
     </div>
     <div class="btn-group">
@@ -750,6 +772,13 @@ async function loadSettings() {
     document.querySelectorAll('.global-field').forEach(el => {
       el.value = g[el.dataset.field] || '';
     });
+    // Zeitsynchronisation ist technisch pro Panel (cfg.panels[].time_sync),
+    // in der UI aber wie ein globales Setting behandelt (siehe saveSettings) —
+    // zum Anzeigen reicht der Wert des ersten Panels, falls vorhanden.
+    const ts = (cfg.panels && cfg.panels[0] && cfg.panels[0].time_sync) || {};
+    document.getElementById('ts-enabled').checked = !!ts.enabled;
+    document.getElementById('ts-source').value    = ts.source || 'system';
+    document.getElementById('ts-topic').value      = ts.topic  || '';
   } catch(e) { toast('Fehler: ' + e.message, 'err'); }
 }
 
@@ -792,6 +821,15 @@ async function saveSettings() {
   document.querySelectorAll('.global-field').forEach(el => {
     cfg.global[el.dataset.field] = el.value.trim();
   });
+  // Auf alle konfigurierten Panels anwenden (UI behandelt es wie ein
+  // globales Setting, siehe Kommentar in loadSettings) — bei 0 Panels
+  // (noch keines angelegt) ist die Schleife einfach ein No-Op.
+  const tsValue = {
+    enabled: document.getElementById('ts-enabled').checked,
+    source:  document.getElementById('ts-source').value,
+    topic:   document.getElementById('ts-topic').value.trim(),
+  };
+  (cfg.panels || []).forEach(p => { p.time_sync = tsValue; });
   try {
     await api('config', 'POST', cfg);
     loxStructure = null; // Cache invalidieren

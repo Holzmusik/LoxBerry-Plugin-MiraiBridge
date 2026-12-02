@@ -214,8 +214,7 @@ def build_topics(panel, global_cfg, lox_structure):
         topics["t_weather_prefix"] = panel["weather_topic_prefix"]
 
     global_map = {
-        "time_uuid": "t_time", "date_uuid": "t_date", "dow_uuid": "t_dow",
-        "year_uuid": "t_year", "outside_temp_uuid": "t_outside_temp",
+        "time_backup_uuid": "t_time_backup", "outside_temp_uuid": "t_outside_temp",
         "outside_humidity_uuid": "t_outside_hum",
     }
     for key, uuid in (global_cfg or {}).items():

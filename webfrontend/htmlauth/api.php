@@ -323,9 +323,11 @@ function build_topics($panel, $global, $loxStructure) {
     // restlichen Topic-Suffixe sind fest (siehe MiraiPanel-LCD mqtt_router.yaml).
     if (!empty($panel['weather_topic_prefix'])) $topics['t_weather_prefix'] = $panel['weather_topic_prefix'];
 
+    // time_backup_uuid ersetzt die vormals 4 einzelnen Felder
+    // time_uuid/date_uuid/dow_uuid/year_uuid (2026-12-02 konsolidiert) —
+    // siehe MiraiPanel-LCD globals.yaml Topic_TimeBackup.
     $globalMap = [
-        'time_uuid' => 't_time', 'date_uuid' => 't_date', 'dow_uuid' => 't_dow',
-        'year_uuid' => 't_year', 'outside_temp_uuid' => 't_outside_temp',
+        'time_backup_uuid' => 't_time_backup', 'outside_temp_uuid' => 't_outside_temp',
         'outside_humidity_uuid' => 't_outside_hum',
     ];
     foreach (($global ?? []) as $key => $uuid) {

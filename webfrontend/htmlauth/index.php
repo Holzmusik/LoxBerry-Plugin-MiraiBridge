@@ -128,6 +128,10 @@ body.theme-glass-disabled .mp-app {
 .mp-app .field { margin-bottom: 14px; }
 .mp-app .field label { display: block; font-size: 12px; color: var(--txt2); margin-bottom: 5px; }
 .mp-app .field input, .mp-app .field select { width: 100%; }
+/* Checkbox explizit ausnehmen — sonst zieht die width:100%-Regel oben sie
+   auf volle Spaltenbreite und sie rendert als leere weiße Box statt als
+   kleines Häkchen-Kästchen (siehe "Aktiv"-Feld bei Zeitsynchronisation). */
+.mp-app .field input[type=checkbox] { width: auto; height: 18px; accent-color: var(--acc); cursor: pointer; }
 .mp-app .row { display: flex; gap: 12px; }
 .mp-app .row .field { flex: 1; }
 

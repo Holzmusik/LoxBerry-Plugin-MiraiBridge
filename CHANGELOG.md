@@ -29,6 +29,17 @@ Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
   gemacht: `=`-Padding am Ende des base64-Strings wurde bisher
   abgeschnitten, was nur bei bestimmten URL-Längen zuschlug - erklärt,
   warum nur EINIGE Cover betroffen waren, nicht alle.
+- **Regression aus beta.27**: die Payload-Prüfung für Panel→Loxone-Befehle
+  (`CMD_VALUE_RE`, siehe Sicherheitsreview 2026-11-27) verbot JEDEN
+  Schrägstrich im Wert - LightControllerV2s eigenes, legitimes
+  Kommandoformat für Szenen (`changeTo/<sceneNr>`) wurde dadurch komplett
+  blockiert, lautlos verworfen (nur im Bridge-Log sichtbar: "Payload
+  enthält ungültige Zeichen"). Betraf Licht An/Aus UND die Szenenauswahl
+  im Panel-Overlay gleichermaßen (beide nutzen `changeTo/<n>`), nicht aber
+  Status-Feedback (andere Richtung, ungeprüft). Jetzt explizit genau ein
+  zusätzliches "Wort/Zahl"-Segment erlaubt statt generell jeden
+  Schrägstrich zu verbieten - ein injizierter zweiter UUID-Pfad bleibt
+  weiterhin blockiert (UUIDs sind keine reinen Ziffern).
 
 ## [Unreleased] - 2026-11-28
 

@@ -930,7 +930,18 @@ async function main() {
   // der UUID im Kommando "jdev/sps/io/<uuid>/<value>" - ein "/" darin würde
   // zusätzliche Pfadsegmente einschleusen. Echte Werte (Zahlen, on/off,
   // Up/Down-Pulse etc.) enthalten nie "/" oder Leerraum.
-  const CMD_VALUE_RE = /^[^/\s]+$/;
+  //
+  // Nachgebessert (2026-12-03, auf Hardware gefunden): die Regel war zu
+  // pauschal - LightControllerV2s EIGENES, legitimes Kommandoformat für
+  // Szenen ("changeTo/<sceneNr>", siehe MiraiPanel-LCD modules/light_template.yaml
+  // + lvgl_ui.yaml) braucht genau diesen einen Schrägstrich und wurde
+  // dadurch komplett blockiert (Licht An/Aus UND Szenenauswahl, beides
+  // nutzt changeTo/<n>) - lautlos verworfen, nur im Bridge-Log sichtbar.
+  // Jetzt explizit genau ein "Wort/Zahl"-Segment zusätzlich erlaubt, statt
+  // generell jeden Schrägstrich durchzulassen - ein injizierter zweiter
+  // UUID-Pfad (".../changeTo/<uuid>/...") besteht weiterhin nicht aus
+  // reinen Ziffern und bleibt blockiert.
+  const CMD_VALUE_RE = /^[^/\s]+(\/[0-9]+)?$/;
 
   // node-lox-ws-api's send_command() hat keinerlei Fehlerbehandlung/Rückgabe
   // (kein Callback, kein Promise, keine Prüfung ob die Verbindung überhaupt

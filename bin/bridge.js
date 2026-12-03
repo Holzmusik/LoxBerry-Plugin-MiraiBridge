@@ -322,6 +322,42 @@ function buildCommandAllowlist(cfg, loxStructure) {
 // aktuell falls sich doch mal was ändert, ohne die Box unnötig zu pollen.
 const FAVORITES_REFRESH_MS = 10 * 60 * 1000;
 
+// Sonn Core liefert manche coverurl-Werte in getroomfavs_result nicht direkt,
+// sondern über seinen eigenen Re-Proxy-Wrapper
+// "/imgcache/<cache-id>/<base64(original-url)>?viaproxy=<uuid>". Auf
+// Hardware beobachtet (2026-12-02, nach einem Sonn-Core-Dev-Update): Sonn
+// Cores eigene Web-UI kann diesen Wrapper auflösen (eigene Session), unser
+// anonymer Fetch in cover_proxy.php bekommt dagegen HTTP 502 — vermutlich
+// eine Session-/Referer-Prüfung, die nur innerhalb von Sonn Cores eigenem
+// Frontend gilt. Da die Bridge laut Design egal funktionieren soll, ob
+// Sonn Core oder ein echter Audioserver dahintersteckt (siehe Kommentar
+// oben), wickeln wir diesen Wrapper hier aus: base64 decodieren ergibt
+// meist eine öffentlich erreichbare Original-URL (CDN etc.), die ohne
+// Sonn-Core-Session funktioniert. Erkennung/Decodierung schlägt fehl →
+// Original-URL unverändert lassen (kein Totalausfall durch einen zu
+// aggressiven Unwrap-Versuch).
+function unwrapSonnCoreImgcache(url) {
+  if (!url) return url;
+  // "=" gehört zur Capture-Gruppe dazu (2026-12-03 nachgebessert) - Padding
+  // am Ende eines base64-Strings ist in einem URL-Pfadsegment unbedenklich
+  // (RFC 3986), wurde hier aber abgeschnitten, sobald die Original-URL-Länge
+  // Padding brauchte (nicht durch 3 teilbar) → kaputtes base64 → Decodierung
+  // ergab keine gültige http(s)-URL → Fallback auf die Wrapper-URL, die dann
+  // wieder am 502 scheiterte. Erklärt, warum nur EINIGE Cover betroffen waren.
+  const m = /\/imgcache\/[^/]+\/([A-Za-z0-9_=-]+)/.exec(url);
+  if (!m) return url;
+  try {
+    const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = Buffer.from(b64, 'base64').toString('utf8');
+    if (/^https?:\/\//i.test(decoded)) {
+      if (logLevel.enabled(logLevel.DEBUG)) console.log(`[cover] imgcache entpackt: ${url} -> ${decoded}`);
+      return decoded;
+    }
+    if (logLevel.enabled(logLevel.DEBUG)) console.warn(`[cover] imgcache erkannt, aber Decodierung ergab keine http(s)-URL, Original behalten: ${url} -> "${decoded}"`);
+  } catch (e) { /* Decodierung fehlgeschlagen — Original-URL behalten */ }
+  return url;
+}
+
 // ── Zeitsynchronisation fürs Panel (2026-12-02) ────────────
 // Siehe "time_sync" im bridge.json-Schema-Kommentar oben. Gibt der
 // MiraiPanel-LCD-Firmware eine Zeitquelle unabhängig von SNTP — für Panels
@@ -413,7 +449,13 @@ function setupAudioZones(cfg, mqttClient) {
       publishIfChanged('title',  `${topicBase}/track/title`,   state.title);
       publishIfChanged('artist', `${topicBase}/track/artist`,  state.artist);
       publishIfChanged('album',  `${topicBase}/track/album`,   state.album);
-      publishIfChanged('cover',  `${topicBase}/track/coverUrl`, state.cover);
+      // unwrapSonnCoreImgcache(): state.cover kann, genau wie coverurl in
+      // getRoomFavorites() unten, hinter Sonn Cores /imgcache/-Wrapper
+      // stecken (siehe Kommentar dort) - ohne Unwrap bekäme cover_proxy.php
+      // auch fürs AKTUELL LAUFENDE Stück einen 502, nicht nur für Favoriten.
+      // Bug 2026-12-03: dieser zweite Anwendungsfall fehlte in der ersten
+      // Fassung des Fixes.
+      publishIfChanged('cover',  `${topicBase}/track/coverUrl`, unwrapSonnCoreImgcache(state.cover));
       publishIfChanged('state',  `${topicBase}/state`,         state.playing ? 'playing' : 'paused');
       publishIfChanged('volume', `${topicBase}/volume`,        state.volume);
       publishIfChanged('online', `${topicBase}/server/online`, '1');
@@ -491,8 +533,9 @@ function setupAudioZones(cfg, mqttClient) {
             return;
           }
           const items = await ctrl.getRoomFavorites(zoneNum);
+          const itemsOut = items.map((it) => ({ ...it, coverurl: unwrapSonnCoreImgcache(it.coverurl) }));
           if (mqttClient.connected) {
-            mqttClient.publish(`${topicBase}/favorites`, JSON.stringify({ items }), { qos: 0, retain: true });
+            mqttClient.publish(`${topicBase}/favorites`, JSON.stringify({ items: itemsOut }), { qos: 0, retain: true });
           }
         } catch (e) {
           console.warn(`[audio] Panel "${panel.name}": Favoriten-Abfrage fehlgeschlagen: ${e.message}`);

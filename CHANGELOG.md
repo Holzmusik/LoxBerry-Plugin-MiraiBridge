@@ -2,6 +2,23 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-03
+
+### Fix
+- **Cover-Bilder fehlten nach Sonn-Core-Dev-Update** (manche Favoriten UND
+  der aktuell laufende Titel): Sonn Core liefert `coverurl`/`state.cover`
+  seit einem Dev-Update manchmal über seinen eigenen Re-Proxy-Wrapper
+  (`/imgcache/<id>/<base64-url>`), den nur Sonn Cores eigene Web-UI (mit
+  Session) auflösen kann - unser anonymer Fetch in `cover_proxy.php` bekam
+  dafür HTTP 502. `unwrapSonnCoreImgcache()` deckt das jetzt ab: dekodiert
+  die eingebettete Original-URL (meist ein öffentlich erreichbares CDN) und
+  nutzt die statt des Wrappers. War schon für Favoriten vorbereitet, fehlte
+  aber beim aktuell laufenden Titel (`state.cover`) - dadurch blieb das
+  Cover auch beim Abspielen leer. Zusätzlich die Decodierung robuster
+  gemacht: `=`-Padding am Ende des base64-Strings wurde bisher
+  abgeschnitten, was nur bei bestimmten URL-Längen zuschlug - erklärt,
+  warum nur EINIGE Cover betroffen waren, nicht alle.
+
 ## [Unreleased] - 2026-11-28
 
 ### Fix

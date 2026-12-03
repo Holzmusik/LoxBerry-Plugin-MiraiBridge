@@ -45,8 +45,18 @@ const { getAudioserverControlClient } = require('./audioserver_auth');
 // Snapshot 2026-09-29 (siehe reference_loxone_radio_streampal_urls Memory).
 // coverurl = Loxone-eigene, offen erreichbare Domain (radio.loxonecloud.com)
 // -- NICHT track_coverurl (coverart.streampal.net), das war in Tests leer.
+//
+// "Best of Xmas" (Saison-Sender, 2026-12-04 ergänzt): per
+// audio/cfg/getservicefolder/loxoneradio/0/50 gegen einen ECHTEN Loxone-
+// Audioserver gefunden (dev/probe_loxoneradio_servicefolder.js) - taucht
+// dort als id "loxoneradio:stream:8f2c61a9" mit
+// streamurl "https://de.streampal.net/auth/play.cgi?stream=loxone_loxone1"
+// auf. Wie bei "Focus" (.../play.cgi?stream=loxone_loxone0, siehe oben)
+// play.cgi durch die direkte, auf Hardware verifizierte Mount-URL ersetzt
+// (200/audio-mpeg bestätigt).
 const STATIONS = [
   { name: 'Focus',                       stream: 'https://de.streampal.net/streams/mounts/loxone_loxone0', cover: 'https://radio.loxonecloud.com/coverart/449c2aa2.jpg' },
+  { name: 'Best of Xmas',                stream: 'https://de.streampal.net/streams/mounts/loxone_loxone1', cover: 'https://radio.loxonecloud.com/coverart/8f2c61a9.jpg' },
   { name: 'Best of 80s',                 stream: 'https://de.streampal.net/streams/mounts/4U_80s',         cover: 'https://radio.loxonecloud.com/coverart/b78094f3.jpg' },
   { name: 'Best of 90s',                 stream: 'https://de.streampal.net/streams/mounts/4U_90s',         cover: 'https://radio.loxonecloud.com/coverart/b642fec4.jpg' },
   { name: 'Jazz & Soul',                 stream: 'https://de.streampal.net/streams/mounts/4U_bar',         cover: 'https://radio.loxonecloud.com/coverart/9f198c6a.jpg' },

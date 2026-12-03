@@ -2,6 +2,17 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-04
+
+### Added
+- **"Best of Xmas"-Saisonsender** zur Liste der als Loxone-Radio-Favoriten
+  einrichtbaren Sender (`bin/loxone_radio_setup.js`) hinzugefügt. Gefunden
+  über `audio/cfg/getservicefolder/loxoneradio/0/50` gegen einen echten
+  Loxone-Audioserver (neues Diagnose-Skript
+  `dev/probe_loxoneradio_servicefolder.js`) - der Sender folgt, anders als
+  die 13 Genre-Sender (`4U_<name>`), demselben "loxone_loxoneN"-Schema wie
+  "Focus" und war daher nicht erratbar.
+
 ## [Unreleased] - 2026-12-03
 
 ### Fix

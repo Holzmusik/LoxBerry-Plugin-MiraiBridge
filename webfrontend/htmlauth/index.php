@@ -475,6 +475,24 @@ body.theme-glass-disabled .mp-app {
       <div style="font-size:12px;color:var(--txt2);margin-top:10px;">
         Broker-Adresse und Zugangsdaten kommen aus dem LoxBerry MQTT-Gateway-Plugin.
       </div>
+
+      <label style="display:flex;align-items:center;gap:8px;margin-top:14px;padding-top:14px;border-top:1px solid var(--brd);cursor:pointer;">
+        <input type="checkbox" id="mqtt-tls-enabled"> TLS-Verschlüsselung für die Bridge-Verbindung verwenden
+      </label>
+      <div style="font-size:12px;color:var(--txt2);margin-top:4px;">
+        Nur nötig, wenn der Broker auch wirklich einen TLS-Listener anbietet (sonst bleibt alles wie bisher, unverschlüsselt). Das CA-Zertifikat unten bestätigt, dass der Broker vertrauenswürdig ist — exakt dasselbe Zertifikat, das auch die Panels in ihrer eigenen Web-UI eintragen.
+      </div>
+      <div class="field" style="margin-top:10px;">
+        <label>Broker-Port (optional)</label>
+        <input type="number" id="mqtt-tls-port" placeholder="leer = automatisch (8883 bei TLS)" min="1" max="65535">
+      </div>
+      <div class="field">
+        <label>CA-Zertifikat (PEM)</label>
+        <textarea id="mqtt-ca-input" rows="6" style="font-family:monospace;font-size:11px;width:100%;box-sizing:border-box" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"></textarea>
+      </div>
+      <div style="font-size:12px;color:var(--txt2);">
+        Zertifikat: <span id="mqtt-ca-status">–</span> — leer lassen und speichern lässt ein bereits hinterlegtes Zertifikat unangetastet.
+      </div>
     </div>
     <div class="card">
       <div class="card-title">Globale Werte (Zeit &amp; Außenklima)</div>
@@ -746,7 +764,11 @@ function showPage(id, el) {
 // nach dem Speichern beim Zurückwechseln kurzzeitig wieder der alte Stand
 // erscheint (gerade gespeicherte Werte scheinen "verschwunden").
 async function api(path, method='GET', body=null) {
-  const opts = { method, headers:{'Content-Type':'application/json'}, cache:'no-store' };
+  // X-Requested-With: CSRF-Schutz (Sicherheitsreview 2026-12-03, M3) - api.php
+  // verlangt diesen Header jetzt auf JEDEM Request. Custom-Header erzwingt
+  // einen CORS-Preflight, den eine fremde Seite ohne passende
+  // Access-Control-Allow-*-Antwort nicht übersteht.
+  const opts = { method, headers:{'Content-Type':'application/json','X-Requested-With':'MiraiBridge'}, cache:'no-store' };
   if (body) opts.body = JSON.stringify(body);
   const r = await fetch('api.php?action=' + path, opts);
   if (!r.ok) {
@@ -783,6 +805,15 @@ async function loadSettings() {
     document.getElementById('ts-enabled').checked = !!ts.enabled;
     document.getElementById('ts-source').value    = ts.source || 'system';
     document.getElementById('ts-topic').value      = ts.topic  || '';
+    // Sicherheitsreview 2026-12-03 (M5), UI ergänzt 2026-12-09: TLS für die
+    // Bridge-eigene MQTT-Verbindung (bin/bridge.js) - opt-in, siehe dort.
+    // Das Zertifikat selbst kommt NIE in dieser Antwort zurück (nur ein
+    // "vorhanden ja/nein"-Flag von api.php, cfg.mqtt_ca_present) - gleiche
+    // "nicht aus Sicherheitsgründen zurückladen"-Logik wie beim MQTT-Passwort.
+    const m = cfg.mqtt || {};
+    document.getElementById('mqtt-tls-enabled').checked = !!m.tls;
+    document.getElementById('mqtt-tls-port').value = m.port || '';
+    document.getElementById('mqtt-ca-status').textContent = cfg.mqtt_ca_present ? 'vorhanden ✓' : 'nicht hinterlegt';
   } catch(e) { toast('Fehler: ' + e.message, 'err'); }
 }
 
@@ -834,8 +865,23 @@ async function saveSettings() {
     topic:   document.getElementById('ts-topic').value.trim(),
   };
   (cfg.panels || []).forEach(p => { p.time_sync = tsValue; });
+
+  // Sicherheitsreview 2026-12-03 (M5), UI ergänzt 2026-12-09.
+  cfg.mqtt = {
+    tls:  document.getElementById('mqtt-tls-enabled').checked,
+    port: parseInt(document.getElementById('mqtt-tls-port').value) || null,
+  };
+  // Zertifikat nur mitschicken, wenn neu eingefügt - leeres Feld lässt ein
+  // bereits hinterlegtes Zertifikat unangetastet (api.php überschreibt die
+  // Datei nur bei nicht-leerem Wert). Wird NIE dauerhaft in cfg gehalten,
+  // nur für diesen einen Request angehängt.
+  const caPem = document.getElementById('mqtt-ca-input').value.trim();
+  if (caPem) cfg.mqtt_ca_pem = caPem;
+
   try {
     await api('config', 'POST', cfg);
+    delete cfg.mqtt_ca_pem;
+    document.getElementById('mqtt-ca-input').value = '';
     loxStructure = null; // Cache invalidieren
     toast('Einstellungen gespeichert — Bridge wird neu gestartet…');
     await api('bridge_restart', 'POST');
@@ -1079,21 +1125,52 @@ async function scanPanels() {
     wrap.style.display = 'block';
     list.innerHTML = '';
     if (devices._error) {
-      list.innerHTML = `<div style="color:var(--err,#e53935);font-size:13px;">⚠ ${devices._error}<br><small>Auf LoxBerry ausführen: <code>sudo apt-get install -y mosquitto-clients</code></small></div>`;
+      const errBox = document.createElement('div');
+      errBox.style.cssText = 'color:var(--err,#e53935);font-size:13px;';
+      errBox.append('⚠ ' + devices._error, document.createElement('br'));
+      const small = document.createElement('small');
+      small.append('Auf LoxBerry ausführen: ');
+      const code = document.createElement('code');
+      code.textContent = 'sudo apt-get install -y mosquitto-clients';
+      small.append(code);
+      errBox.append(small);
+      list.append(errBox);
       return;
     }
     if (!devices.length) {
       list.innerHTML = '<div style="color:var(--txt2);font-size:13px;">Keine MiraiPanel-Geräte gefunden — ist das Topic <code>mirai/+/ip</code> im MQTT Explorer sichtbar?</div>';
       return;
     }
+    // Sicherheitsreview 2026-12-03 (M2): d.name/d.ip/d.friendly_name kommen
+    // aus einem MQTT-Topic, das JEDER Client im LAN beliebig publishen kann
+    // (siehe api.php scan_mqtt_devices()) - vorher per innerHTML-Template-
+    // String eingesetzt, inklusive eines "onclick=\"...('${d.name}')\""-
+    // Attributs (Stored XSS UND Attribut-Escape mit einem einzelnen Anführungszeichen
+    // im Namen). DOM-Konstruktion mit textContent statt innerHTML, Klick-
+    // Handler über addEventListener (echte JS-Closure, kein String-Attribut)
+    // schließt beide Lücken strukturell, unabhängig vom Inhalt.
     devices.forEach(d => {
-      list.innerHTML += `
-        <div class="ctrl-item" style="cursor:pointer;" onclick="pickScannedDevice('${d.name}','${d.ip}')">
-          <div>
-            <div style="font-weight:600;font-size:13px;">${d.friendly_name} <span class="badge ${d.online ? 'online' : 'warn'}">${d.online ? 'online' : 'offline'}</span></div>
-            <div class="ctrl-type">${d.name}${d.ip ? ' · ' + d.ip : ' · IP unbekannt, bitte manuell eintragen'}</div>
-          </div>
-        </div>`;
+      const item = document.createElement('div');
+      item.className = 'ctrl-item';
+      item.style.cursor = 'pointer';
+      item.addEventListener('click', () => pickScannedDevice(d.name, d.ip));
+
+      const titleRow = document.createElement('div');
+      titleRow.style.cssText = 'font-weight:600;font-size:13px;';
+      titleRow.append(d.friendly_name + ' ');
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (d.online ? 'online' : 'warn');
+      badge.textContent = d.online ? 'online' : 'offline';
+      titleRow.append(badge);
+
+      const typeRow = document.createElement('div');
+      typeRow.className = 'ctrl-type';
+      typeRow.textContent = d.name + (d.ip ? ' · ' + d.ip : ' · IP unbekannt, bitte manuell eintragen');
+
+      const inner = document.createElement('div');
+      inner.append(titleRow, typeRow);
+      item.append(inner);
+      list.append(item);
     });
   } catch(e) {
     toast('Scan fehlgeschlagen: ' + e.message, 'err');

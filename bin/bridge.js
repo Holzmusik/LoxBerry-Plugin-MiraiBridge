@@ -5,6 +5,7 @@ const path = require('path');
 const net  = require('net');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const WebSocket = require('ws');
 const mqtt = require('mqtt');
@@ -100,15 +101,41 @@ function loadMiniserverConn(msno) {
   };
 }
 
+// Sicherheitsreview 2026-12-03 (M5): die Bridge verband sich bisher IMMER
+// per Klartext-MQTT, egal ob der Broker TLS anbietet. TLS ist hier bewusst
+// opt-in über die eigene bridge.json (cfg.mqtt.tls/caFile/port), NICHT über
+// general.json - LoxBerrys eigenes MQTT-Gateway-Plugin kennt kein TLS-Flag,
+// und general.json wird von diesem Plugin nicht verwaltet. Ob der Broker
+// TLS spricht, entscheidet weiterhin der Nutzer selbst (Klartext bleibt
+// möglich, solange der Broker den Port noch anbietet) - ohne cfg.mqtt.tls
+// verhält sich das hier exakt wie vorher, nichts bricht bei bestehenden
+// Installationen.
 function loadMqttConn() {
   const general = readGeneralJson();
   const m = general.Mqtt;
   if (!m || !m.Brokerhost) throw new Error('MQTT Gateway ist in LoxBerry nicht konfiguriert (general.json → Mqtt.Brokerhost)');
+  const mqttCfg = cfg.mqtt || {};
+  const tls = !!mqttCfg.tls;
+  if (!tls) {
+    console.warn('[mqtt] Verbindung läuft unverschlüsselt (Klartext) - TLS wird empfohlen, siehe README ("cfg.mqtt.tls" in bridge.json)');
+  } else if (!mqttCfg.caFile) {
+    throw new Error('cfg.mqtt.tls ist aktiviert, aber cfg.mqtt.caFile fehlt (Pfad zum CA-Zertifikat des Brokers)');
+  }
+  // general.json kennt i.d.R. nur den ueberhaupt konfigurierten Broker-Port
+  // (meist 1883) - ein separat per Hand eingerichteter TLS-Listener (8883)
+  // taucht dort nicht automatisch auf. Explizites cfg.mqtt.port gewinnt
+  // immer; sonst beim Umstieg auf TLS den uebliche Standardport annehmen,
+  // statt blind general.json's Plaintext-Port fuer TLS zu benutzen.
+  let port = parseInt(m.Brokerport, 10) || 1883;
+  if (mqttCfg.port) port = parseInt(mqttCfg.port, 10);
+  else if (tls && port === 1883) port = 8883;
   return {
     host: m.Brokerhost,
-    port: parseInt(m.Brokerport, 10) || 1883,
+    port,
     user: m.Brokeruser || undefined,
     pass: m.Brokerpass || undefined,
+    tls,
+    caFile: mqttCfg.caFile,
   };
 }
 
@@ -767,7 +794,11 @@ async function main() {
   }
 
   // ── MQTT Client ──────────────────────────────────────────
-  mqttClient = mqtt.connect({
+  // Sicherheitsreview 2026-12-03 (M5): TLS nur, wenn cfg.mqtt.tls gesetzt
+  // ist (siehe loadMqttConn()) - sonst exakt das bisherige Plaintext-
+  // Verhalten. rejectUnauthorized bleibt true (keine Abkürzung über
+  // ungeprüfte Zertifikate), minVersion verhindert veraltete TLS-Aushandlung.
+  const mqttOpts = {
     host:     mqttConn.host,
     port:     mqttConn.port,
     username: mqttConn.user,
@@ -775,7 +806,14 @@ async function main() {
     clientId: 'mirai-bridge',
     clean:    true,
     reconnectPeriod: 5000,
-  });
+  };
+  if (mqttConn.tls) {
+    mqttOpts.protocol = 'mqtts';
+    mqttOpts.ca = fs.readFileSync(mqttConn.caFile);
+    mqttOpts.rejectUnauthorized = true;
+    mqttOpts.minVersion = 'TLSv1.2';
+  }
+  mqttClient = mqtt.connect(mqttOpts);
 
   // Echter Audioserver / Sonn Core: reines IP+Zone-Routing, unabhängig von
   // der Loxone-Struktur (siehe setupAudioZones()-Kommentar) — registriert
@@ -1007,9 +1045,37 @@ async function main() {
 // vorgesehen.
 const ZONE_SCAN_PORT = 17091;
 
+// Sicherheitsreview 2026-12-03 (M1, KRITISCH): dieser Server lauscht zwar nur
+// auf 127.0.0.1 - erreichbar war er trotzdem von JEDEM im LAN, per SSRF über
+// das unauthentifizierte cover_proxy.php (html/, kein Login). Ein Angreifer
+// konnte so /setup-loxone-radio mit einer selbstgewählten Ziel-IP aufrufen
+// lassen und über die anschließende Authentifizierung
+// (getAudioserverControlClient -> audioserver_auth.js _authenticate()) ein
+// Miniserver-Admin-JWT exfiltrieren (siehe cover_proxy.php-Kommentar für die
+// volle Kette). Jetzt zusätzlich ein Zufallstoken, das NUR api.php (derselbe
+// Host, liest dieselbe Datei) kennt - der cover_proxy.php-SSRF-Weg bleibt
+// damit tot, selbst falls dessen eigener Filter je eine Lücke hätte.
+const SCAN_TOKEN_FILE = path.join(PATHS.data, 'scan.token');
+let scanToken = null;
+function ensureScanToken() {
+  try {
+    scanToken = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SCAN_TOKEN_FILE, scanToken, { mode: 0o600 });
+  } catch (e) {
+    console.error('[scan] Token konnte nicht geschrieben werden:', e.message);
+  }
+}
+
 function startZoneScanServer(port) {
+  ensureScanToken();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
+
+    if (!scanToken || req.headers['x-mirai-scan-token'] !== scanToken) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'forbidden' }));
+      return;
+    }
 
     if (url.pathname === '/scan-zones') {
       const host = url.searchParams.get('host');
@@ -1017,6 +1083,14 @@ function startZoneScanServer(port) {
       if (!host) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'host fehlt' }));
+        return;
+      }
+      // Zweite Absicherung neben dem Token (M1): Ziel muss eine eigene
+      // LAN-Adresse sein - derselbe Zweck wie bei isAllowedPanelHost() unten
+      // (Audioserver/Sonn Core laufen immer im eigenen Heimnetz, nie extern).
+      if (!isAllowedPanelHost(host)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid host' }));
         return;
       }
 
@@ -1045,16 +1119,25 @@ function startZoneScanServer(port) {
     // loxone_radio_setup.js) — z.B. nach einer Sonn-Core-Neuinstallation
     // erneut auslösbar, ohne Dubletten (Idempotenz-Check dort). msno kommt
     // NICHT aus dem Web-UI (panel.audioserver_msno ist dort bisher nicht
-    // editierbar) — Fallback auf cfg.loxone.msno, exakt wie in
-    // setupAudioZones() oben.
+    // editierbar) — immer cfg.loxone.msno, exakt wie in setupAudioZones()
+    // oben. Sicherheitsreview 2026-12-03 (M1): ein "?msno="-Query-Override
+    // gab es hier vorher zusätzlich - kein legitimer Aufrufer nutzte ihn
+    // (api.php übergibt beim Aufruf dieses Endpunkts nie msno in der URL,
+    // siehe dort), er war reine zusätzliche Angriffsfläche über denselben
+    // SSRF-Weg (freie Miniserver-Auswahl bei mehreren konfigurierten
+    // Minisys). Jetzt entfernt.
     if (url.pathname === '/setup-loxone-radio') {
       const host = url.searchParams.get('host');
       const wsPort = parseInt(url.searchParams.get('port'), 10) || 7091;
-      const msnoParam = url.searchParams.get('msno');
-      const msno = msnoParam || (cfg.loxone && cfg.loxone.msno);
+      const msno = cfg.loxone && cfg.loxone.msno;
       if (!host) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'host fehlt' }));
+        return;
+      }
+      if (!isAllowedPanelHost(host)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid host' }));
         return;
       }
       if (!msno) {

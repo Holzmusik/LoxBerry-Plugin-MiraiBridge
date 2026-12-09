@@ -2,6 +2,50 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-09
+
+### Security
+- **SSRF in `cover_proxy.php` (KRITISCH)**: holte jede http(s)-URL ohne
+  Ziel-Prüfung, auch `127.0.0.1` und jede LAN-Adresse - da der Endpunkt
+  unauthentifiziert ist (`html/`, kein Login), konnte jeder im LAN darüber
+  bridge.js' Zonen-Scan-Server (127.0.0.1:17091) erreichen und über
+  `/setup-loxone-radio` eine eigene Ziel-IP einschleusen; die anschließende
+  Authentifizierung sendet dorthin ein Miniserver-Admin-JWT, verschlüsselt
+  mit einem vom Ziel selbst gelieferten Public Key - ein Angreifer mit dem
+  passenden privaten Schlüssel kann es entschlüsseln. Fix: neue
+  Ziel-Validierung (private/Loopback-Adressen blockiert, Redirects werden
+  manuell mit erneuter Prüfung verfolgt statt automatisch, Quellbild-Größe
+  wird vor dem Resize geprüft - Dekompressionsbomben-Schutz).
+- **Fehlendes Token-Gate auf `127.0.0.1:17091`**: zusätzlich zur SSRF-Lücke
+  oben jetzt ein Zufallstoken (`scan.token`, 0600), das bridge.js beim Start
+  erzeugt und `/scan-zones`/`/setup-loxone-radio` verlangen; `api.php`
+  (einziger legitimer Aufrufer) schickt es mit. Außerdem eine
+  Host-Allowlist (nur RFC1918/`.local`) auf den `host`-Parameter und den
+  bisher ungenutzten `?msno=`-Query-Override entfernt.
+- **Stored XSS im Netzwerk-Scan**: Gerätename/-IP aus einem frei
+  publizierbaren MQTT-Topic landeten per `innerHTML`-Template-String direkt
+  im DOM, inklusive eines verwundbaren `onclick="...('${d.name}')"`-
+  Attributs. Jetzt DOM-Konstruktion mit `textContent`/`addEventListener`
+  (index.php) plus serverseitiger Denylist gefährlicher Zeichen (api.php).
+- **CSRF auf allen `api.php`-Aktionen**: kein Origin-/Content-Type-Check -
+  eine fremde Seite konnte per "simple request" (kein CORS-Preflight)
+  Config ändern, Panels neu konfigurieren oder die Bridge neu starten
+  (`bridge_restart` lief sogar über reinen GET, z.B. via `<img src>`).
+  Jetzt zwingend `X-Requested-With: MiraiBridge` + striktes
+  `application/json` bei POST.
+- **MQTT-Broker-Passwort im Klartext geloggt** (`scan_panels`-Aktion) -
+  jetzt nur noch Host/Port.
+- **TLS für die eigene MQTT-Verbindung (opt-in)**: `bin/bridge.js` verband
+  sich bisher immer per Klartext, egal was der Broker anbietet. Neu:
+  `cfg.mqtt.tls`/`cfg.mqtt.caFile`/`cfg.mqtt.port` in `bridge.json` - ohne
+  diese Einstellung bleibt alles wie bisher (reine Empfehlungs-Logzeile),
+  mit `tls: true` verbindet sich die Bridge per TLS (`rejectUnauthorized`
+  bleibt an). Dafür jetzt auch eine echte Web-UI (Einstellungen → MQTT
+  Broker): TLS-Schalter, Port-Feld, CA-Zertifikat-Textfeld - keine
+  SSH/Konsolen-Aktion auf dem LoxBerry mehr nötig. Das Zertifikat wird
+  serverseitig (`api.php`) in eine feste Datei geschrieben, nie als Rohtext
+  in `bridge.json` oder zurück an den Browser gegeben.
+
 ## [Unreleased] - 2026-12-04
 
 ### Added

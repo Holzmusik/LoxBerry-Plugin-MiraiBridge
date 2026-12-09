@@ -14,8 +14,36 @@ if ($url === '') {
 $target_w = isset($_GET['w']) ? max(1, min(800, (int)$_GET['w'])) : 0;
 $target_h = isset($_GET['h']) ? max(1, min(800, (int)$_GET['h'])) : 0;
 
-$scheme = parse_url($url, PHP_URL_SCHEME);
-if (!in_array($scheme, ['http', 'https'], true)) {
+// Sicherheitsreview 2026-12-03 (M1, KRITISCH): dieser Endpunkt holte jede
+// http(s)-URL ohne jede Ziel-Prüfung - auch 127.0.0.1 und jede LAN-Adresse.
+// Da er in html/ liegt (kein Login), konnte JEDER im LAN darüber bridge.js'
+// eigenen, nur auf 127.0.0.1 lauschenden Zonen-Scan-Server (Port 17091,
+// siehe startZoneScanServer()) ansprechen und so /setup-loxone-radio mit
+// einer selbstgewählten Ziel-IP aufrufen lassen - die Bridge verbindet sich
+// dann zu diesem Host und sendet im Zuge der Authentifizierung ein
+// Miniserver-Admin-JWT (RSA-verschlüsselt mit einem vom ZIEL gelieferten
+// Public Key), das der Angreifer mit seinem eigenen privaten Schlüssel
+// entschlüsseln kann. Echte Cover-URLs sind IMMER öffentlich erreichbar
+// (siehe unwrapSonnCoreImgcache()-Kommentar in bridge.js) - eine Sperre
+// gegen private/loopback-Ziele bricht also keinen echten Anwendungsfall.
+function is_public_http_url(string $url) {
+    $p = @parse_url($url);
+    if (!$p || !in_array($p['scheme'] ?? '', ['http', 'https'], true) || empty($p['host'])) return false;
+    if (isset($p['user']) || isset($p['pass'])) return false; // kein userinfo@-Teil
+    $port = $p['port'] ?? (($p['scheme'] === 'https') ? 443 : 80);
+    if (!in_array($port, [80, 443, 8080, 8443], true)) return false;
+    $host = $p['host'];
+    // IP-Literal direkt prüfen, sonst auflösen (gethostbynamel) - JEDE
+    // aufgelöste Adresse muss öffentlich sein (verhindert auch simples
+    // DNS-Rebinding auf eine Mischung aus öffentlichen/privaten A-Records).
+    $ips = filter_var($host, FILTER_VALIDATE_IP) ? [$host] : (@gethostbynamel($host) ?: []);
+    if (!$ips) return false;
+    foreach ($ips as $ip) {
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return false;
+    }
+    return true;
+}
+if (!is_public_http_url($url)) {
     http_response_code(400);
     exit;
 }
@@ -80,19 +108,56 @@ if (is_file($cache_file) && (time() - filemtime($cache_file)) < $cache_ttl) {
 $t_fetch_start = microtime(true);
 $fetch_ms = 0;
 if ($data === false || strlen($data) < 8) {
-    $ctx = stream_context_create(['http' => [
-        'timeout'       => 8,
-        'user_agent'    => 'ESPHome-CoverProxy/1.0',
-        'ignore_errors' => true,
-    ]]);
     // Sicherheitsreview 2026-11-27 (Punkt 1): Download-Groesse war bisher
     // unbegrenzt (file_get_contents() liest alles in den Speicher) - Cover-
     // Thumbnails sind winzig, 4 MB ist grosszuegig, bricht aber eine
     // absichtlich riesige Antwort ab statt sie komplett zu laden.
     $max_bytes = 4 * 1024 * 1024;
+
+    // Sicherheitsreview 2026-12-03 (M1): "follow_location" war bisher nicht
+    // gesetzt (PHP-Default = automatisch folgen) - eine zum Fetch-Zeitpunkt
+    // als öffentlich validierte URL könnte per Redirect trotzdem auf
+    // 127.0.0.1/LAN umleiten. Jetzt manuell folgen, mit erneuter Prüfung pro
+    // Hop (max. 3), statt dem automatischen, ungeprüften PHP-Verhalten zu
+    // vertrauen.
+    $current_url = $url;
     $data = false;
-    $fh = @fopen($url, 'rb', false, $ctx);
-    if ($fh !== false) {
+    $http_code = 0;
+    for ($hop = 0; $hop < 4; $hop++) {
+        $ctx = stream_context_create(['http' => [
+            'timeout'         => 8,
+            'user_agent'      => 'ESPHome-CoverProxy/1.0',
+            'ignore_errors'   => true,
+            'follow_location' => 0,
+        ]]);
+        $fh = @fopen($current_url, 'rb', false, $ctx);
+        if ($fh === false) { $data = false; break; }
+
+        $headers = stream_get_meta_data($fh)['wrapper_data'] ?? [];
+        $status_line = $headers[0] ?? '';
+        preg_match('#^HTTP/\S+\s+(\d+)#', $status_line, $sm);
+        $http_code = isset($sm[1]) ? (int) $sm[1] : 0;
+
+        if (in_array($http_code, [301, 302, 303, 307, 308], true)) {
+            fclose($fh);
+            $location = null;
+            foreach ($headers as $h) {
+                if (stripos($h, 'Location:') === 0) { $location = trim(substr($h, 9)); break; }
+            }
+            if (!$location) { $data = false; break; }
+            // Relative Redirects (selten bei CDNs, aber moeglich) gegen die
+            // aktuelle URL aufloesen, dann erneut validieren.
+            $resolved = @parse_url($location) && isset(parse_url($location)['host'])
+                ? $location
+                : (function () use ($current_url, $location) {
+                    $base = parse_url($current_url);
+                    return ($base['scheme'] ?? 'http') . '://' . ($base['host'] ?? '') . $location;
+                })();
+            if (!is_public_http_url($resolved)) { $data = false; break; }
+            $current_url = $resolved;
+            continue;
+        }
+
         $buf = '';
         while (!feof($fh)) {
             $chunk = fread($fh, 65536);
@@ -102,7 +167,9 @@ if ($data === false || strlen($data) < 8) {
         }
         fclose($fh);
         $data = $buf;
+        break;
     }
+
     $fetch_ms = (int) round((microtime(true) - $t_fetch_start) * 1000);
     if ($data === false || strlen($data) < 8) {
         error_log(sprintf('cover_proxy: FETCH FEHLGESCHLAGEN nach %dms url=%s', $fetch_ms, $url));
@@ -123,6 +190,19 @@ if ($data === false || strlen($data) < 8) {
             if (time() - filemtime($f) > $out_cache_max_age) @unlink($f);
         }
     }
+}
+
+// Sicherheitsreview 2026-12-03 (M1): Quellbild-Dimensionen wurden bisher nie
+// geprüft, nur die Ausgabegröße (w/h-Parameter oben) - ein paar KB kleines,
+// aber absichtlich riesig codiertes Bild (Dekompressionsbombe) hätte
+// imagecreatefromstring() trotzdem auf volle Auflösung im Speicher
+// entpacken lassen. Cover brauchen nie mehr als wenige hundert Pixel.
+$size = @getimagesizefromstring($data);
+if ($size === false || $size[0] <= 0 || $size[1] <= 0 || $size[0] > 4000 || $size[1] > 4000
+    || ($size[0] * $size[1]) > 4000000) {
+    error_log(sprintf('cover_proxy: Quellbild abgelehnt (Größe %s) url=%s', $size ? "{$size[0]}x{$size[1]}" : 'unlesbar', $url));
+    http_response_code(400);
+    exit;
 }
 
 // Alle Formate (auch JPEG) via php-gd re-encodieren → garantiert Baseline-JPEG

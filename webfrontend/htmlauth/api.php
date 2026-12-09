@@ -13,6 +13,24 @@ $CFG_FILE   = $lbpconfigdir . '/bridge.json';
 $LOX_CACHE  = $lbpdatadir . '/lox_structure.json';
 $LOG_FILE   = $lbplogdir . '/bridge.log';
 $BRIDGE_SERVICE = 'miraibridge';
+$SCAN_TOKEN_FILE = $lbpdatadir . '/scan.token';
+// Sicherheitsreview 2026-12-03 (M5), UI ergänzt 2026-12-09: fester Pfad
+// statt vom Nutzer eingetragen - vermeidet, dass irgendjemand hier einen
+// beliebigen Dateipfad vorgeben könnte (bin/bridge.js liest cfg.mqtt.caFile
+// und übergibt es direkt an fs.readFileSync()).
+$MQTT_CA_FILE = $lbpdatadir . '/mqtt-ca.crt';
+
+// Sicherheitsreview 2026-12-03 (M1): Token, das bridge.js beim Start neu
+// erzeugt (siehe dort ensureScanToken()) und das dessen lokaler
+// Zonen-Scan-Server (127.0.0.1:17091) jetzt für /scan-zones und
+// /setup-loxone-radio verlangt - verhindert, dass ein SSRF-Umweg über ein
+// anderes, ungeschütztes Skript (z.B. cover_proxy.php) diese Endpunkte
+// erreichen kann. api.php liegt auf demselben Host und darf die Datei lesen.
+function scan_token() {
+    global $SCAN_TOKEN_FILE;
+    $t = @file_get_contents($SCAN_TOKEN_FILE);
+    return $t !== false ? trim($t) : '';
+}
 
 // Feste, angehängte Logdatei statt LOGSTART()/LOGEND() pro Request: api.php
 // wird von der SPA sehr häufig aufgerufen (Polling, jede Nutzeraktion) — ein
@@ -121,9 +139,26 @@ function scan_mqtt_devices() {
     $userArg = !empty($mqtt['brokeruser']) ? '-u ' . escapeshellarg($mqtt['brokeruser']) : '';
     $passArg = !empty($mqtt['brokerpass']) ? '-P ' . escapeshellarg($mqtt['brokerpass']) : '';
     $cmd = "timeout 5 mosquitto_sub -h {$host} -p {$port} {$userArg} {$passArg} -t 'mirai/+/ip' -t 'mirai/+/status' -v 2>&1";
-    $log->INF('scan_panels: ' . $cmd);
+    // Sicherheitsreview 2026-12-03 (M4): $cmd NICHT loggen - enthaelt das
+    // MQTT-Broker-Passwort im Klartext (-P ...), landet sonst dauerhaft in
+    // api.log. Host/Port reichen zur Diagnose, falls der Scan leer bleibt.
+    $log->INF('scan_panels: mosquitto_sub -h ' . $host . ' -p ' . $port . ' ...');
     $out = (string)@shell_exec($cmd);
     $log->INF('scan_panels: Ergebnis: [' . trim($out) . ']');
+
+    // Sicherheitsreview 2026-12-03 (M2): Name/IP kommen aus einem MQTT-Topic,
+    // das JEDER Client im Netz beliebig publishen kann - roh in innerHTML
+    // eingesetzt (index.php) waere das Stored XSS. Die eigentliche Korrektur
+    // ist dortiges Escaping (clientseitig, Primaerschutz), hier zusaetzlich
+    // eine Denylist statt einer engen Allowlist: cfg_panel_id ist auf dem
+    // Panel selbst frei eingebbar (Leerzeichen/Umlaute erlaubt, siehe
+    // MiraiPanel-LCD web_server.h) - eine strikte "[A-Za-z0-9_-]"-Allowlist
+    // wuerde so benannte, echte Geraete aus der Scan-Liste verschwinden
+    // lassen. Nur HTML-strukturell gefaehrliche Zeichen + Steuerzeichen
+    // blockieren, alles andere (inkl. Leerzeichen/Umlaute) bleibt erlaubt.
+    $has_dangerous_chars = function (string $s): bool {
+        return (bool) preg_match('/[<>"\'`&\x00-\x1F]/', $s);
+    };
 
     $ips = [];      // name => ip
     $statuses = []; // name => online/offline
@@ -133,9 +168,15 @@ function scan_mqtt_devices() {
         if (count($parts) < 2) continue;
         [$topic, $payload] = $parts;
         if (preg_match('#^mirai/([^/]+)/ip$#', $topic, $m)) {
-            $ips[$m[1]] = trim($payload);
+            $name = $m[1];
+            $ip = trim($payload);
+            if ($has_dangerous_chars($name) || strlen($name) > 64) continue;
+            if (!filter_var($ip, FILTER_VALIDATE_IP)) continue;
+            $ips[$name] = $ip;
         } elseif (preg_match('#^mirai/([^/]+)/status$#', $topic, $m)) {
-            $statuses[$m[1]] = strtolower(trim($payload));
+            $name = $m[1];
+            if ($has_dangerous_chars($name) || strlen($name) > 64) continue;
+            $statuses[$name] = strtolower(trim($payload));
         }
     }
 
@@ -337,18 +378,65 @@ function build_topics($panel, $global, $loxStructure) {
     return $topics;
 }
 
+// Sicherheitsreview 2026-12-03 (M3): api.php prüfte weder Origin noch
+// Content-Type - eine fremde Webseite konnte per fetch(..., {mode:'no-cors',
+// headers:{'Content-Type':'text/plain'}}) einen "simple request" (kein
+// CORS-Preflight) an action=config/send_topics/bridge_restart schicken; die
+// LoxBerry-Basic-Auth hängt der Browser automatisch an. Ein Custom-Header
+// erzwingt einen Preflight (der ohne passende CORS-Antwort scheitert), ein
+// striktes JSON-Content-Type schließt dieselbe Lücke zusätzlich für POST.
+// index.php's zentrale api()-Hilfsfunktion (einziger Aufrufer im gesamten
+// Projekt, siehe grep) setzt beide bereits.
+if (($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') !== 'MiraiBridge') {
+    http_response_code(403);
+    echo json_encode(['error' => 'forbidden']);
+    exit;
+}
+if ($_SERVER['REQUEST_METHOD'] === 'POST'
+    && stripos($_SERVER['CONTENT_TYPE'] ?? '', 'application/json') !== 0) {
+    http_response_code(415);
+    echo json_encode(['error' => 'unsupported content type']);
+    exit;
+}
+
 $action = $_GET['action'] ?? '';
 $body   = json_decode(file_get_contents('php://input'), true) ?? [];
 
 switch ($action) {
 
     // ── Konfiguration lesen/schreiben ───────────────────────
+    // Sicherheitsreview 2026-12-03 (M5), UI ergänzt 2026-12-09: TLS-
+    // Einstellungen für bin/bridge.js' eigene MQTT-Verbindung. Das
+    // CA-Zertifikat selbst geht NIE als Rohtext in bridge.json - nur ein
+    // fester Dateipfad ($MQTT_CA_FILE), den bridge.js liest. "mqtt_ca_pem"
+    // ist ein rein transientes Body-Feld (nur bei einem neuen Zertifikat
+    // gesetzt, siehe index.php saveSettings()), wird hier verarbeitet und
+    // danach verworfen - landet nie in der gespeicherten Config.
     case 'config':
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!empty($body['mqtt_ca_pem']) && is_string($body['mqtt_ca_pem'])) {
+                $pem = trim($body['mqtt_ca_pem']);
+                if (strpos($pem, '-----BEGIN CERTIFICATE-----') === false) {
+                    err('CA-Zertifikat: kein gültiges PEM-Format erkannt');
+                }
+                if (strlen($pem) > 16384) err('CA-Zertifikat zu groß');
+                file_put_contents($MQTT_CA_FILE, $pem);
+                // Weltlesbar statt nur fuer den Ersteller (api.php laeuft als
+                // Web-Server-User, bin/bridge.js als "loxberry" - ohne
+                // gemeinsame Gruppe koennte "loxberry" die Datei sonst nicht
+                // lesen). Unschaedlich: ein CA-Zertifikat ist ohnehin zur
+                // Weitergabe gedacht, keine geheime Information.
+                @chmod($MQTT_CA_FILE, 0644);
+            }
+            unset($body['mqtt_ca_pem'], $body['mqtt_ca_present']);
+            if (!isset($body['mqtt']) || !is_array($body['mqtt'])) $body['mqtt'] = [];
+            $body['mqtt']['caFile'] = $MQTT_CA_FILE;
             cfg_save($CFG_FILE, $body);
             echo json_encode(['ok'=>true]);
         } else {
-            echo json_encode(cfg_load($CFG_FILE));
+            $data = cfg_load($CFG_FILE);
+            $data['mqtt_ca_present'] = is_file($MQTT_CA_FILE) && filesize($MQTT_CA_FILE) > 0;
+            echo json_encode($data);
         }
         break;
 
@@ -509,7 +597,10 @@ switch ($action) {
         if ($host === '') err('Audioserver-Host fehlt');
         $url = 'http://127.0.0.1:17091/scan-zones?host=' . urlencode($host) . '&port=' . $port;
         // Timeout > die 3s, die bridge.js für den Scan selbst braucht.
-        $ctx = stream_context_create(['http' => ['timeout' => 6]]);
+        $ctx = stream_context_create(['http' => [
+            'timeout' => 6,
+            'header'  => "X-Mirai-Scan-Token: " . scan_token() . "\r\n",
+        ]]);
         $result = @file_get_contents($url, false, $ctx);
         if ($result === false) err('Bridge nicht erreichbar — läuft der Dienst?', 502, 'ERR');
         header('Content-Type: application/json');
@@ -528,7 +619,10 @@ switch ($action) {
         if ($host === '') err('Audioserver-Host fehlt');
         $url = 'http://127.0.0.1:17091/setup-loxone-radio?host=' . urlencode($host) . '&port=' . $port;
         // Grosszuegiges Timeout: 13 Sender x ~400ms Pause + Verbindungsaufbau/Auth.
-        $ctx = stream_context_create(['http' => ['timeout' => 20]]);
+        $ctx = stream_context_create(['http' => [
+            'timeout' => 20,
+            'header'  => "X-Mirai-Scan-Token: " . scan_token() . "\r\n",
+        ]]);
         $result = @file_get_contents($url, false, $ctx);
         if ($result === false) err('Bridge nicht erreichbar — läuft der Dienst?', 502, 'ERR');
         header('Content-Type: application/json');

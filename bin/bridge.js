@@ -798,6 +798,14 @@ async function main() {
   // ist (siehe loadMqttConn()) - sonst exakt das bisherige Plaintext-
   // Verhalten. rejectUnauthorized bleibt true (keine Abkürzung über
   // ungeprüfte Zertifikate), minVersion verhindert veraltete TLS-Aushandlung.
+  // mirai/bridge/status als Last Will (retained): zeigt in Loxone sofort
+  // "offline", sobald der Prozess stirbt oder die MQTT-Verbindung abreißt,
+  // ohne dass die Bridge selbst noch etwas senden muss (Nutzer-Vorschlag
+  // 2026-12-15, Vorbild EaseeMQTT-Plugin, siehe bridge.go Connect()).
+  const BRIDGE_STATUS_TOPIC    = 'mirai/bridge/status';
+  const BRIDGE_HEARTBEAT_TOPIC = 'mirai/bridge/heartbeat';
+  const BRIDGE_HEARTBEAT_INTERVAL_MS = 60000;
+
   const mqttOpts = {
     host:     mqttConn.host,
     port:     mqttConn.port,
@@ -806,6 +814,7 @@ async function main() {
     clientId: 'mirai-bridge',
     clean:    true,
     reconnectPeriod: 5000,
+    will: { topic: BRIDGE_STATUS_TOPIC, payload: 'offline', qos: 1, retain: true },
   };
   if (mqttConn.tls) {
     mqttOpts.protocol = 'mqtts';
@@ -814,6 +823,20 @@ async function main() {
     mqttOpts.minVersion = 'TLSv1.2';
   }
   mqttClient = mqtt.connect(mqttOpts);
+
+  // Herzschlag (Unix-Zeit, NICHT retained — ein alter Wert darf nach einem
+  // Absturz nicht wie ein Lebenszeichen aussehen, siehe EaseeMQTT-Plugin).
+  // Kommt bewusst nur, wenn ZUSÄTZLICH zur Broker-Verbindung auch die
+  // Miniserver-WS-Verbindung authentifiziert ist (loxAuthorized, siehe unten
+  // bei loxApi.on('authorized'/'close')) — die Bridge ist ohne Miniserver für
+  // Panels/Loxone nutzlos, auch wenn MQTT selbst noch steht. "loxAuthorized"
+  // wird erst weiter unten deklariert; das ist unkritisch, da dieser Callback
+  // erst asynchron (Broker-Antwort bzw. Timer) nach Ablauf von main() feuert.
+  function publishBridgeHeartbeat() {
+    if (!mqttClient.connected || !loxAuthorized) return;
+    mqttClient.publish(BRIDGE_HEARTBEAT_TOPIC, String(Math.floor(Date.now() / 1000)), { qos: 0, retain: false });
+  }
+  setInterval(publishBridgeHeartbeat, BRIDGE_HEARTBEAT_INTERVAL_MS);
 
   // Echter Audioserver / Sonn Core: reines IP+Zone-Routing, unabhängig von
   // der Loxone-Struktur (siehe setupAudioZones()-Kommentar) — registriert
@@ -830,7 +853,9 @@ async function main() {
   // beim Reconnect verloren. Siehe subscribeLoxCmd() weiter oben.
   mqttClient.on('connect', () => {
     console.log('[mqtt] Verbunden mit Broker');
+    mqttClient.publish(BRIDGE_STATUS_TOPIC, 'online', { qos: 1, retain: true });
     subscribeLoxCmd();
+    publishBridgeHeartbeat();
   });
 
   // Panel → Loxone: nur UUIDs, die in bridge.json als Panel-Control (oder
@@ -902,6 +927,7 @@ async function main() {
   loxApi.on('authorized',      () => {
     loxAuthorized = true;
     console.log('[lox] Authentifiziert ✓');
+    publishBridgeHeartbeat(); // sofort, nicht erst bis zu 60s auf den Timer warten
     // Die Lib holt LoxAPP3.json nach jeder Authentifizierung selbst und meldet
     // sie per 'get_structure_file'. Bleibt das aus, wären wir verbunden, aber
     // ohne Filter — alle Sensor-/Zustandsupdates würden dann still verworfen

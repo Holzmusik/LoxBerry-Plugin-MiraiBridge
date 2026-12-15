@@ -23,21 +23,39 @@ $target_h = isset($_GET['h']) ? max(1, min(800, (int)$_GET['h'])) : 0;
 // dann zu diesem Host und sendet im Zuge der Authentifizierung ein
 // Miniserver-Admin-JWT (RSA-verschlüsselt mit einem vom ZIEL gelieferten
 // Public Key), das der Angreifer mit seinem eigenen privaten Schlüssel
-// entschlüsseln kann. Echte Cover-URLs sind IMMER öffentlich erreichbar
-// (siehe unwrapSonnCoreImgcache()-Kommentar in bridge.js) - eine Sperre
-// gegen private/loopback-Ziele bricht also keinen echten Anwendungsfall.
+// entschlüsseln kann.
+//
+// KORREKTUR (2026-12-15, auf Hardware gefunden): die Behauptung oben
+// ("echte Cover-URLs sind IMMER öffentlich erreichbar") war falsch - genau
+// das war schon als offener Punkt vermerkt (project_cover_proxy_hmac_
+// signature_todo). MiraiPanel-LCDs audio_favs.h (cover_proxy_url()) baut für
+// Sonn-Core-native Favoriten OHNE externe coverurl bewusst eine LOKALE URL
+// ("http://<audio_server_ip>:7090/api/v1/zones/<zone>/cover..." - siehe
+// project_cover_decoder_architecture: "lokaler Sonn-Core-Endpunkt statt
+// externer CDN"), die dieser Filter seitdem fälschlich blockierte (HTTP 400,
+// Cover blieb leer). Deshalb jetzt eine eng gefasste Ausnahme: NUR Port 7090
+// mit genau diesem Pfad-Muster darf eine private Adresse sein - Port 17091
+// (die eigentliche Schwachstelle oben) ist davon nie betroffen, jeder
+// andere Pfad auf 7090 bleibt ebenfalls blockiert.
 function is_public_http_url(string $url) {
     $p = @parse_url($url);
     if (!$p || !in_array($p['scheme'] ?? '', ['http', 'https'], true) || empty($p['host'])) return false;
     if (isset($p['user']) || isset($p['pass'])) return false; // kein userinfo@-Teil
-    $port = $p['port'] ?? (($p['scheme'] === 'https') ? 443 : 80);
-    if (!in_array($port, [80, 443, 8080, 8443], true)) return false;
     $host = $p['host'];
+    $port = $p['port'] ?? (($p['scheme'] === 'https') ? 443 : 80);
+
+    $is_sonncore_zone_cover = $port === 7090
+        && preg_match('#^/api/v1/zones/[^/]+/cover$#', $p['path'] ?? '');
+    if (!$is_sonncore_zone_cover && !in_array($port, [80, 443, 8080, 8443], true)) return false;
+
     // IP-Literal direkt prüfen, sonst auflösen (gethostbynamel) - JEDE
     // aufgelöste Adresse muss öffentlich sein (verhindert auch simples
-    // DNS-Rebinding auf eine Mischung aus öffentlichen/privaten A-Records).
+    // DNS-Rebinding auf eine Mischung aus öffentlichen/privaten A-Records) -
+    // außer im Sonn-Core-Ausnahmefall oben, wo eine private Adresse genau
+    // der erwartete, einzig sinnvolle Fall ist.
     $ips = filter_var($host, FILTER_VALIDATE_IP) ? [$host] : (@gethostbynamel($host) ?: []);
     if (!$ips) return false;
+    if ($is_sonncore_zone_cover) return true;
     foreach ($ips as $ip) {
         if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return false;
     }

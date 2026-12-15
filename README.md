@@ -64,6 +64,25 @@ nicht automatisch abgleichen — derselbe Wert muss zusätzlich 1:1 in der
 Panel-eigenen Weboberfläche unter „Zeitsynchronisation" → „Zeit-Sync-Topic
 (MQTT)" eingetragen werden, sonst hört das Panel nie zu.
 
+## Bridge-Überwachung in Loxone (Status/Heartbeat)
+
+Die Bridge publiziert zwei Dienst-Topics, mit denen Loxone erkennen kann, ob
+der Dienst noch läuft — dafür im MQTT Gateway (Tab „Abonnements") einmalig
+abonnieren und per Virtuellem Eingang/UDP-Befehl nach demselben Muster wie
+die übrigen `mirai/...`-Topics auswerten:
+
+- `mirai/bridge/status` — `online`/`offline`, **retained**, als MQTT-Last-Will
+  gesetzt. Stirbt der Bridge-Prozess oder reißt die Verbindung zum Broker ab,
+  setzt der Broker selbst (ohne Zutun der Bridge) automatisch `offline`.
+- `mirai/bridge/heartbeat` — aktuelle Unix-Zeit, alle 60s publiziert,
+  **nicht retained** (ein alter Wert soll nach einem Absturz nicht wie ein
+  frisches Lebenszeichen aussehen). Kommt bewusst nur, wenn die Bridge
+  **zusätzlich** zur Broker-Verbindung auch beim Miniserver authentifiziert
+  ist — ohne Miniserver-Verbindung ist die Bridge für Panels/Loxone ohnehin
+  nutzlos, auch wenn MQTT selbst noch steht. In Loxone per Watchdog
+  überwachen: bleibt der Wert länger als ~2 Minuten stehen, hängt entweder
+  die Bridge selbst oder ihre Verbindung zum Miniserver.
+
 ## Lizenz / Drittanbieter-Bibliotheken
 
 Dieses Projekt steht unter der [MIT-Lizenz](LICENSE). Verwendete

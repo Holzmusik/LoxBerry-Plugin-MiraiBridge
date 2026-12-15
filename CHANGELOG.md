@@ -2,6 +2,32 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-15
+
+### Added
+- **Bridge-Überwachung für Loxone**: `mirai/bridge/status` (online/offline,
+  retained, als MQTT-Last-Will gesetzt — der Broker setzt `offline` von
+  selbst, sobald der Prozess stirbt oder die Verbindung abreißt) und
+  `mirai/bridge/heartbeat` (Unix-Zeit, alle 60s, nicht retained), nach dem
+  Vorbild des EaseeMQTT-Plugins. Der Herzschlag kommt bewusst nur, wenn
+  zusätzlich zur Broker-Verbindung auch die Miniserver-WS-Verbindung
+  authentifiziert ist (`loxAuthorized`) — ohne Miniserver ist die Bridge für
+  Panels/Loxone ohnehin nutzlos, ein Herzschlag ohne diese Bedingung würde
+  "alles ok" vortäuschen, obwohl z.B. nur der Pfad zum Miniserver tot ist.
+  Siehe README.md, Abschnitt "Bridge-Überwachung in Loxone".
+
+### Fix
+- **Regression aus beta.34**: der SSRF-Filter in `cover_proxy.php` (siehe
+  2026-12-03 weiter unten) blockierte fälschlich Sonn-Core-native
+  Audio-Favoriten ohne externe Cover-URL - deren Cover kommt bei Design
+  (`project_cover_decoder_architecture`) bewusst von Sonn Cores eigenem,
+  lokalen Zonen-Endpunkt (`http://<audio-server-ip>:7090/api/v1/zones/
+  <zone>/cover`), also einer LAN-Adresse. Auf Hardware beobachtet: Cover
+  blieb leer, HTTP 400 im Panel-Log. Jetzt eine eng gefasste Ausnahme (nur
+  Port 7090 + exaktes Pfad-Muster) statt einer pauschalen Sperre aller
+  privaten Adressen - die eigentliche Schwachstelle (Port 17091, beliebiger
+  Pfad) bleibt davon unberührt.
+
 ## [Unreleased] - 2026-12-09
 
 ### Security

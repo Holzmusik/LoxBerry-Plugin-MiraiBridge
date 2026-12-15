@@ -8,9 +8,18 @@
 # bestaetigt: nach einem Plugin-Update war bridge.json komplett leer
 # ("panels": []), alle Panel-/Raum-/Audio-Zuordnungen weg.
 #
-# Sichert bridge.json an einen Ort ausserhalb von config/plugins/... -
-# postroot.sh (das NACH der Neuanlage des Ordners laeuft) stellt sie wieder
-# her. Siehe dort fuer die Gegenseite dieses Mechanismus.
+# 2026-12-15 auf Hardware bestaetigt: derselbe purge_installation-Mechanismus
+# loescht auch "data/plugins/miraibridge/" - fataler Absturz direkt nach
+# einem Update, weil mqtt-ca.crt (vom User per Web-UI hochgeladenes
+# MQTT-TLS-Zertifikat, siehe api.php $MQTT_CA_FILE) fehlte und bridge.js
+# ungefangen auf readFileSync() abbrach. Urspruenglich wurde data/plugins/...
+# faelschlich fuer update-sicher gehalten (nur config/ war bis dahin
+# getestet) - jetzt dieselbe Backup/Restore-Logik auch fuer diese Datei.
+#
+# Sichert bridge.json + mqtt-ca.crt an einen Ort ausserhalb von
+# config/plugins/.../data/plugins/... - postroot.sh (das NACH der Neuanlage
+# der Ordner laeuft) stellt beide wieder her. Siehe dort fuer die Gegenseite
+# dieses Mechanismus.
 #
 # Echte Parameterreihenfolge (siehe plugininstall.pl, identisch zu
 # postroot.sh): $1=tempfile $2=pname $3=pfolder $4=pversion $5=lbhomedir
@@ -20,9 +29,11 @@
 LBHOMEDIR="${5:-/opt/loxberry}"
 PFOLDER="${3:-miraibridge}"
 CFGDIR="$LBHOMEDIR/config/plugins/$PFOLDER"
+DATADIR="$LBHOMEDIR/data/plugins/$PFOLDER"
 BACKUP_DIR="/tmp/miraibridge-preupgrade-backup"
 
 mkdir -p "$BACKUP_DIR"
 [ -f "$CFGDIR/bridge.json" ] && cp -a "$CFGDIR/bridge.json" "$BACKUP_DIR/bridge.json"
+[ -f "$DATADIR/mqtt-ca.crt" ] && cp -a "$DATADIR/mqtt-ca.crt" "$BACKUP_DIR/mqtt-ca.crt"
 
 exit 0

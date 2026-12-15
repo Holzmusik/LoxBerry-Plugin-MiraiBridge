@@ -2,6 +2,23 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-15 (Nachtrag)
+
+### Fix
+- **Fataler Absturz nach Update bei aktiviertem MQTT-TLS**: LoxBerrys
+  Installer löscht bei JEDEM Plugin-Update nicht nur `config/plugins/
+  miraibridge/` (bereits seit längerem für `bridge.json` abgefangen),
+  sondern auch `data/plugins/miraibridge/` - dort liegt das per Web-UI hochgeladene
+  MQTT-CA-Zertifikat (`mqtt-ca.crt`). Fehlte es, stürzte bridge.js beim
+  nächsten Start ungefangen ab, solange `cfg.mqtt.tls` aktiv war - die
+  komplett MQTT-unabhängige Miniserver-Steuerung ging dabei mit unter. Auf
+  Hardware beobachtet (Update auf beta.36). Fix: `preupgrade.sh` sichert
+  jetzt auch `mqtt-ca.crt`, `postroot.sh` stellt sie wieder her (gleiches
+  Schema wie für bridge.json). Zusätzlich: ein weiterhin fehlendes/nicht
+  lesbares Zertifikat lässt die Bridge nicht mehr abstürzen, sondern nur
+  noch die MQTT-Verbindung selbst fehlschlagen (laut geloggt) - Miniserver/
+  Panels bleiben davon unberührt.
+
 ## [Unreleased] - 2026-12-15
 
 ### Added

@@ -817,10 +817,23 @@ async function main() {
     will: { topic: BRIDGE_STATUS_TOPIC, payload: 'offline', qos: 1, retain: true },
   };
   if (mqttConn.tls) {
-    mqttOpts.protocol = 'mqtts';
-    mqttOpts.ca = fs.readFileSync(mqttConn.caFile);
-    mqttOpts.rejectUnauthorized = true;
-    mqttOpts.minVersion = 'TLSv1.2';
+    // 2026-12-15 auf Hardware gefunden: ein fehlendes/nicht lesbares
+    // Zertifikat (z.B. durch den data/plugins/-Verlust bei einem Update,
+    // siehe preupgrade.sh/postroot.sh) liess bridge.js hier ungefangen
+    // abstuerzen - das toetet dann auch die komplett MQTT-unabhaengige
+    // Miniserver-WS-Verbindung mit, obwohl nur der Broker-TLS-Teil betroffen
+    // waere. Jetzt: laut loggen und mit Klartext-Optionen weitermachen -
+    // der Verbindungsversuch schlaegt dann zwar fehl (TLS-Broker nimmt kein
+    // Klartext an), aber als normaler, sichtbarer Reconnect-Loop statt als
+    // Totalausfall der ganzen Bridge.
+    try {
+      mqttOpts.ca = fs.readFileSync(mqttConn.caFile);
+      mqttOpts.protocol = 'mqtts';
+      mqttOpts.rejectUnauthorized = true;
+      mqttOpts.minVersion = 'TLSv1.2';
+    } catch (e) {
+      console.error(`[mqtt] TLS aktiviert, aber CA-Zertifikat nicht lesbar (${mqttConn.caFile}): ${e.message} — bitte Zertifikat in der MiraiBridge-Weboberfläche neu hochladen. Verbindungsversuch läuft vorerst ohne TLS weiter (wird vom Broker abgelehnt).`);
+    }
   }
   mqttClient = mqtt.connect(mqttOpts);
 

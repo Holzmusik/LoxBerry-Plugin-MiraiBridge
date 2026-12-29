@@ -19,6 +19,10 @@ $SCAN_TOKEN_FILE = $lbpdatadir . '/scan.token';
 // beliebigen Dateipfad vorgeben könnte (bin/bridge.js liest cfg.mqtt.caFile
 // und übergibt es direkt an fs.readFileSync()).
 $MQTT_CA_FILE = $lbpdatadir . '/mqtt-ca.crt';
+// Wallbox-Fahrzeugfotos (Fallback, wenn der Zeit-Korrelation kein Fahrzeug
+// zugeordnet ist) — gleiches Muster wie $MQTT_CA_FILE: fester Dateiname pro
+// Slot statt vom Nutzer frei vergebbar (wallbox_image.php liest sie direkt).
+function wallbox_fallback_file($n) { global $lbpdatadir; return $lbpdatadir . "/wallbox-fallback-$n.jpg"; }
 
 // Sicherheitsreview 2026-12-03 (M1): Token, das bridge.js beim Start neu
 // erzeugt (siehe dort ensureScanToken()) und das dessen lokaler
@@ -431,11 +435,40 @@ switch ($action) {
             unset($body['mqtt_ca_pem'], $body['mqtt_ca_present']);
             if (!isset($body['mqtt']) || !is_array($body['mqtt'])) $body['mqtt'] = [];
             $body['mqtt']['caFile'] = $MQTT_CA_FILE;
+
+            // Wallbox-Fallback-Fotos — ebenfalls transiente Body-Felder
+            // (wallbox_fallback_1..3, base64-codiert, siehe index.php
+            // saveSettings()), analog zu mqtt_ca_pem oben. getimagesize()
+            // prüft, dass tatsächlich ein echtes Bild hochgeladen wurde
+            // (gleicher Grundgedanke wie der Dekompressionsbomben-Schutz in
+            // cover_proxy.php — hier reicht die reine Format-/Größenprüfung,
+            // da diese Datei nur lokal gelesen wird, nie selbst erneut
+            // decodiert/resized).
+            for ($n = 1; $n <= 3; $n++) {
+                $key = "wallbox_fallback_$n";
+                if (empty($body[$key]) || !is_string($body[$key])) continue;
+                $raw = base64_decode($body[$key], true);
+                if ($raw === false || strlen($raw) > 2 * 1024 * 1024) {
+                    err("Wallbox-Fallback-Bild $n: ungültig oder zu groß");
+                }
+                $size = @getimagesizefromstring($raw);
+                if ($size === false || $size[0] <= 0 || $size[1] <= 0) {
+                    err("Wallbox-Fallback-Bild $n: kein gültiges Bildformat erkannt");
+                }
+                file_put_contents(wallbox_fallback_file($n), $raw);
+                @chmod(wallbox_fallback_file($n), 0644);
+            }
+            for ($n = 1; $n <= 3; $n++) unset($body["wallbox_fallback_$n"], $body["wallbox_fallback_{$n}_present"]);
+
             cfg_save($CFG_FILE, $body);
             echo json_encode(['ok'=>true]);
         } else {
             $data = cfg_load($CFG_FILE);
             $data['mqtt_ca_present'] = is_file($MQTT_CA_FILE) && filesize($MQTT_CA_FILE) > 0;
+            for ($n = 1; $n <= 3; $n++) {
+                $f = wallbox_fallback_file($n);
+                $data["wallbox_fallback_{$n}_present"] = is_file($f) && filesize($f) > 0;
+            }
             echo json_encode($data);
         }
         break;

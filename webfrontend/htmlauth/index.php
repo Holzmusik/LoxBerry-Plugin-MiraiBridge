@@ -495,6 +495,25 @@ body.theme-glass-disabled .mp-app {
       </div>
     </div>
     <div class="card">
+      <div class="card-title">Wallbox / EV-Laden</div>
+      <div style="font-size:12px;color:var(--txt2);margin-bottom:12px;">
+        Verbindet die Wallbox-Plugins (EaseeMQTT) mit den Fahrzeug-Plugins (PolestarMQTT) zu einem Panel-Widget. Welches Fahrzeug an welcher Wallbox hängt, wird automatisch per Zeit-Korrelation erkannt (keine feste Zuordnung hier) — dafür müssen aber ALLE in Frage kommenden Polestar-Fahrzeug-IDs unten eingetragen sein.
+      </div>
+      <div class="field">
+        <label title="Topic-Prefix, unter dem das EaseeMQTT-Plugin veröffentlicht (siehe dessen eigene Einstellungen)">Easee-Topic-Prefix</label>
+        <input type="text" id="wb-easee-prefix" placeholder="easee/">
+      </div>
+      <div class="field">
+        <label title="Topic-Prefix, unter dem das PolestarMQTT-Plugin veröffentlicht (siehe dessen eigene Einstellungen)">Polestar-Topic-Prefix</label>
+        <input type="text" id="wb-polestar-prefix" placeholder="polestar/">
+      </div>
+      <div class="field">
+        <label title="Alle Polestar-Fahrzeug-IDs (aus PolestarMQTT, z.B. car1, car2), die für die automatische Zuordnung beobachtet werden sollen — kommagetrennt">Polestar-Fahrzeug-IDs</label>
+        <input type="text" id="wb-vehicles" placeholder="car1, car2">
+      </div>
+      <div id="wb-slots"></div>
+    </div>
+    <div class="card">
       <div class="card-title">Globale Werte (Zeit &amp; Außenklima)</div>
       <div style="font-size:12px;color:var(--txt2);margin-bottom:14px;">
         Gilt für alle Panels (Miniserver-weit). Nur Status-Bausteine (InfoOnlyAnalog/-Digital/-Text) — tippen zum Filtern.
@@ -788,8 +807,41 @@ function toast(msg, type='ok') {
 }
 
 // ── Einstellungen ─────────────────────────────────────────────
+// ── Wallbox / EV-Laden ───────────────────────────────────────────
+// 3 feste Slots (siehe bin/bridge.js setupWallbox() — WALLBOX_SLOT_COUNT),
+// pro Slot: Bezeichnung + Easee-Charger-ID (Text) + Fallback-Foto (Upload,
+// nur als Datei im Browser gehalten, bis saveSettings() es tatsächlich
+// liest — kein serverseitiger Zustand vor dem Speichern).
+function renderWallboxSlots() {
+  const el = document.getElementById('wb-slots');
+  let html = '';
+  for (let n = 1; n <= 3; n++) {
+    html += `
+      <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--brd);">
+        <div style="font-weight:600;margin-bottom:8px;">Slot ${n}</div>
+        <div class="field">
+          <label>Bezeichnung</label>
+          <input type="text" id="wb-slot${n}-label" placeholder="z.B. Carport links">
+        </div>
+        <div class="field">
+          <label>Easee-Charger-ID</label>
+          <input type="text" id="wb-slot${n}-charger" placeholder="leer = Slot unbenutzt">
+        </div>
+        <div class="field">
+          <label>Fallback-Foto (zeigt, solange kein Fahrzeug zugeordnet ist)</label>
+          <input type="file" id="wb-slot${n}-image" accept="image/*">
+        </div>
+        <div style="font-size:12px;color:var(--txt2);">
+          Foto: <span id="wb-slot${n}-image-status">–</span>
+        </div>
+      </div>`;
+  }
+  el.innerHTML = html;
+}
+
 async function loadSettings() {
   try {
+    renderWallboxSlots(); // idempotent — baut die 3 Slot-Zeilen vor dem Befüllen unten neu auf
     cfg = await api('config');
     await loadMiniserverSelect(cfg.loxone?.msno);
     await loadMqttInfo();
@@ -814,7 +866,34 @@ async function loadSettings() {
     document.getElementById('mqtt-tls-enabled').checked = !!m.tls;
     document.getElementById('mqtt-tls-port').value = m.port || '';
     document.getElementById('mqtt-ca-status').textContent = cfg.mqtt_ca_present ? 'vorhanden ✓' : 'nicht hinterlegt';
+
+    // Wallbox / EV-Laden (2026-12-17) — siehe bin/bridge.js setupWallbox().
+    const wb = cfg.wallbox || {};
+    document.getElementById('wb-easee-prefix').value    = wb.easee_prefix || '';
+    document.getElementById('wb-polestar-prefix').value = wb.polestar_prefix || '';
+    document.getElementById('wb-vehicles').value        = (wb.vehicles || []).join(', ');
+    const wbSlots = wb.slots || [];
+    for (let n = 1; n <= 3; n++) {
+      const s = wbSlots[n - 1] || null;
+      document.getElementById(`wb-slot${n}-label`).value   = (s && s.label) || '';
+      document.getElementById(`wb-slot${n}-charger`).value = (s && s.easee_charger_id) || '';
+      document.getElementById(`wb-slot${n}-image-status`).textContent =
+        cfg[`wallbox_fallback_${n}_present`] ? 'vorhanden ✓' : 'nicht hinterlegt';
+    }
   } catch(e) { toast('Fehler: ' + e.message, 'err'); }
+}
+
+// Liest eine ausgewählte Datei als base64 (ohne "data:...;base64,"-Präfix) —
+// Promise-basiert, damit saveSettings() unten einfach awaiten kann.
+function readFileAsBase64(fileInput) {
+  return new Promise((resolve, reject) => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) { resolve(null); return; }
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1] || null);
+    reader.onerror = () => reject(new Error('Datei konnte nicht gelesen werden'));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function loadMqttInfo() {
@@ -878,10 +957,37 @@ async function saveSettings() {
   const caPem = document.getElementById('mqtt-ca-input').value.trim();
   if (caPem) cfg.mqtt_ca_pem = caPem;
 
+  // Wallbox / EV-Laden (2026-12-17).
+  cfg.wallbox = {
+    easee_prefix:    document.getElementById('wb-easee-prefix').value.trim(),
+    polestar_prefix: document.getElementById('wb-polestar-prefix').value.trim(),
+    vehicles: document.getElementById('wb-vehicles').value
+      .split(',').map(s => s.trim()).filter(Boolean),
+    slots: [1, 2, 3].map(n => {
+      const charger = document.getElementById(`wb-slot${n}-charger`).value.trim();
+      if (!charger) return null;
+      return {
+        label: document.getElementById(`wb-slot${n}-label`).value.trim() || `Wallbox ${n}`,
+        easee_charger_id: charger,
+      };
+    }),
+  };
+  // Fallback-Fotos nur mitschicken, wenn im Dialog tatsächlich eine neue
+  // Datei gewählt wurde — ein leeres file-Input lässt ein bereits
+  // hinterlegtes Foto unangetastet (gleiche Logik wie beim MQTT-Zertifikat).
+  for (const n of [1, 2, 3]) {
+    const b64 = await readFileAsBase64(document.getElementById(`wb-slot${n}-image`));
+    if (b64) cfg[`wallbox_fallback_${n}`] = b64;
+  }
+
   try {
     await api('config', 'POST', cfg);
     delete cfg.mqtt_ca_pem;
     document.getElementById('mqtt-ca-input').value = '';
+    for (const n of [1, 2, 3]) {
+      delete cfg[`wallbox_fallback_${n}`];
+      document.getElementById(`wb-slot${n}-image`).value = '';
+    }
     loxStructure = null; // Cache invalidieren
     toast('Einstellungen gespeichert — Bridge wird neu gestartet…');
     await api('bridge_restart', 'POST');

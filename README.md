@@ -83,6 +83,35 @@ die übrigen `mirai/...`-Topics auswerten:
   überwachen: bleibt der Wert länger als ~2 Minuten stehen, hängt entweder
   die Bridge selbst oder ihre Verbindung zum Miniserver.
 
+## Wallbox / EV-Laden (Easee + Polestar)
+
+Verbindet die Wallbox-Ladeleistung/-zustand (EaseeMQTT-Plugin) mit den
+Fahrzeugdaten (PolestarMQTT-Plugin) zu einem festen Topic-Schema fürs
+Panel-Widget. In den Bridge-Einstellungen eingerichtet (Easee-/Polestar-
+Topic-Prefix, Polestar-Fahrzeug-IDs, pro Slot Bezeichnung + Easee-
+Charger-ID + optionales Fallback-Foto) — kein Loxone-Bezug, unabhängig von
+`panels`/`controls`.
+
+- `mirai/wallbox/<n>/state/*` (`n` = 1-3, retained): `has_wallbox`,
+  `has_vehicle`, `vehicle_name`, `soc_pct`, `range_km`, `status_text`,
+  `power_kw`, `plug_connected`, `charging`.
+- `mirai/wallbox/<n>/cmd/*`: `start`/`stop` (immer, geht an Easee) sowie
+  `target_soc`/`amp_limit`/`charge_now`/`charge_stop` (nur wenn dem Slot
+  gerade ein Fahrzeug zugeordnet ist, geht an Polestar — das Fahrzeug
+  stoppt den Ladevorgang beim Erreichen von `target_soc` selbstständig,
+  die Bridge überwacht dafür nichts selbst).
+
+**Automatische Fahrzeug-Zuordnung:** Easee weiß nicht, welches Fahrzeug an
+einer Wallbox hängt (Easees API hat kein VIN-/Fahrzeugfeld). Die Bridge
+beobachtet stattdessen Zustandswechsel: verbindet sich eine Wallbox UND
+wechselt innerhalb von 120 Sekunden *genau ein* konfiguriertes
+Polestar-Fahrzeug von getrennt auf verbunden, gilt das als Treffer. Mehrere
+gleichzeitige Kandidaten (zwei Wallboxen oder zwei Fahrzeuge im selben
+Fenster) ergeben bewusst KEINE Zuordnung (Log-Warnung statt Raten) — der
+Slot zeigt dann "kein Fahrzeug" mit dem hinterlegten Fallback-Foto und nur
+einfachem Easee-Start/Stop, ohne Ziel-Ladestand-Funktion. Die Zuordnung
+gilt nur bis zum nächsten Trennen der Wallbox bzw. des Fahrzeugs.
+
 ## Lizenz / Drittanbieter-Bibliotheken
 
 Dieses Projekt steht unter der [MIT-Lizenz](LICENSE). Verwendete

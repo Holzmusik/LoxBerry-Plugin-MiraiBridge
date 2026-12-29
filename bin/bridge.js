@@ -175,7 +175,19 @@ function loadMqttConn() {
 //                                     // nur publiziert, nie an die Firmware gemeldet.
 //       }
 //     }
-//   ]
+//   ],
+//   "wallbox": {                  // optional (2026-12-17) — siehe setupWallbox()
+//     "easee_prefix": "easee/",    // Topic-Prefix des EaseeMQTT-Plugins
+//     "polestar_prefix": "polestar/", // Topic-Prefix des PolestarMQTT-Plugins
+//     "vehicles": ["car1", "car2"], // ALLE zu beobachtenden Polestar-IDs
+//                                    // (fuer die Zeit-Korrelation — nicht nur
+//                                    // die aktuell zugeordneten)
+//     "slots": [                    // IMMER genau 3 Eintraege, null = unbenutzt
+//       { "label": "Carport links",  "easee_charger_id": "EH1" },
+//       { "label": "Carport rechts", "easee_charger_id": "EH2" },
+//       null
+//     ]
+//   }
 // }
 
 // ── Loxone Struktur laden ──────────────────────────────────
@@ -679,6 +691,272 @@ function sendAudioserverCommand(host, port, zone, cmdPath) {
   }).on('error', (e) => console.error(`[audio] Kommando fehlgeschlagen (${url}):`, e.message));
 }
 
+// ── Wallbox/EV-Laden (2026-12-17) ──────────────────────────────────────────
+// Verbindet zwei fremde LoxBerry-Plugins zu einem festen mirai/wallbox/<n>/
+// *-Schema fuers Panel: EaseeMQTT (Ladeleistung/-zustand der physischen
+// Wallbox) + PolestarMQTT (Fahrzeug-SoC/Reichweite/Foto/Sonderladung).
+// Architektur/Diskussion: siehe Plan quizzical-scribbling-cosmos.md.
+//
+// Automatische Fahrzeug-Zuordnung per Zeit-Korrelation: Easees API liefert
+// KEIN VIN-/Fahrzeugfeld (nur "idTag" bei RFID-Nutzung, hier nicht im
+// Einsatz, siehe developer.easee.com/docs/data-transfer) - die Wallbox weiss
+// also nie, welches Auto angeschlossen ist. Verbindet sich eine Wallbox
+// (pilot_mode A->B/C) UND wechselt im selben WALLBOX_MATCH_WINDOW_MS-Fenster
+// GENAU EIN konfiguriertes Polestar-Fahrzeug von DISCONNECTED->CONNECTED,
+// gilt das als Treffer (symmetrisch: die Reihenfolge der beiden Events ist
+// egal, siehe attemptCorrelation()). Mehrere gleichzeitige Kandidaten auf
+// einer der beiden Seiten -> bewusst KEINE Zuordnung statt geraten (siehe
+// Log-Warnung) - der Slot zeigt dann "kein Fahrzeug zugeordnet" mit
+// Fallback-Bild und nur einfachem Easee-Start/Stop.
+const WALLBOX_SLOT_COUNT = 3;
+const WALLBOX_MATCH_WINDOW_MS = 120 * 1000;
+
+function setupWallbox(cfg, mqttClient) {
+  const wb = cfg.wallbox;
+  if (!wb || !Array.isArray(wb.slots) || wb.slots.length === 0) return;
+
+  const easeePrefix = wb.easee_prefix || 'easee/';
+  const polestarPrefix = wb.polestar_prefix || 'polestar/';
+  const vehicles = wb.vehicles || [];
+
+  // Laufzeit-Zustand pro Slot (Index 0..2 = Slot 1..3).
+  const slotState = [];
+  for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) {
+    slotState.push({ slot: wb.slots[i] || null, pilotMode: null, powerKw: 0 });
+  }
+  // vehicleId -> { connStatus, socPct, rangeKm, chargingStatusName, powerWatts, imageUrl }
+  const vehicleState = new Map();
+  for (const v of vehicles) vehicleState.set(v, {});
+
+  const slotVehicle = new Map(); // Slot-Index (0-2) -> vehicleId — die eigentliche Zuordnung
+  const recentWallboxOpen = new Set(); // Slot-Indizes im offenen 120s-Fenster
+  const recentVehicleOpen = new Set(); // vehicleIds im offenen 120s-Fenster
+  const wallboxTimers = new Map();
+  const vehicleTimers = new Map();
+
+  // PHP (wallbox_image.php) kann kein MQTT lesen — kleine JSON-Cache-Datei,
+  // gleiches Muster wie cacheStructure()/lox_structure.json weiter unten.
+  const WALLBOX_STATE_FILE = path.join(PATHS.data, 'wallbox_state.json');
+  function persistWallboxState() {
+    const out = {};
+    for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) {
+      const vehicleId = slotVehicle.get(i);
+      out[i + 1] = vehicleId
+        ? { vehicleId, imageUrl: (vehicleState.get(vehicleId) || {}).imageUrl || null }
+        : null;
+    }
+    try {
+      fs.mkdirSync(PATHS.data, { recursive: true });
+      fs.writeFileSync(WALLBOX_STATE_FILE, JSON.stringify(out));
+    } catch (e) {
+      console.warn('[wallbox] wallbox_state.json konnte nicht geschrieben werden:', e.message);
+    }
+  }
+
+  function publishSlot(idx) {
+    if (!mqttClient.connected) return;
+    const n = idx + 1;
+    const s = slotState[idx];
+    const vehicleId = slotVehicle.get(idx);
+    const v = vehicleId ? (vehicleState.get(vehicleId) || {}) : null;
+    const hasWallbox = !!(s.slot && s.slot.easee_charger_id);
+    const hasVehicle = !!vehicleId;
+    // Easees pilot_mode ist der IEC-61851-Zustandsbuchstabe: "A" = kein
+    // Fahrzeug angeschlossen, alles andere (B/C/D) = angeschlossen.
+    const easeeConnected = !!s.pilotMode && s.pilotMode !== 'A';
+
+    let statusText, socPct, rangeKm, powerKw, plugConnected, charging, vehicleName;
+    if (hasVehicle) {
+      // Polestars eigene, reichhaltigere Daten bevorzugen, sobald ein
+      // Fahrzeug zugeordnet ist (statt der rohen Easee-Werte).
+      const connStatus = v.connStatus || '';
+      plugConnected = connStatus === 'CONNECTED';
+      charging = v.chargingStatusName === 'CHARGING';
+      statusText = v.chargingStatusName || (plugConnected ? 'Verbunden' : 'Kein Fahrzeug');
+      socPct = v.socPct != null ? v.socPct : '';
+      rangeKm = v.rangeKm != null ? v.rangeKm : '';
+      powerKw = v.powerWatts != null ? (v.powerWatts / 1000) : s.powerKw;
+      vehicleName = v.vin || '';
+    } else {
+      plugConnected = easeeConnected;
+      charging = easeeConnected && s.powerKw > 0;
+      statusText = !easeeConnected ? 'Kein Fahrzeug' : (s.powerKw > 0 ? 'Lädt' : 'Verbunden');
+      socPct = '';
+      rangeKm = '';
+      powerKw = s.powerKw;
+      vehicleName = '';
+    }
+
+    const base = `mirai/wallbox/${n}/state/`;
+    const pub = (field, val) => mqttClient.publish(base + field, String(val), { qos: 0, retain: true });
+    pub('has_wallbox',    hasWallbox ? '1' : '0');
+    pub('has_vehicle',    hasVehicle ? '1' : '0');
+    pub('vehicle_name',   vehicleName);
+    pub('soc_pct',        socPct);
+    pub('range_km',       rangeKm);
+    pub('status_text',    statusText);
+    pub('power_kw',       powerKw);
+    pub('plug_connected', plugConnected ? '1' : '0');
+    pub('charging',       charging ? '1' : '0');
+  }
+
+  // Symmetrischer Korrelations-Check — egal ob zuerst die Wallbox oder
+  // zuerst das Fahrzeug "verbunden" meldet, beide Seiten rufen dieselbe
+  // Funktion auf. Nur bereits zugeordnete Slots/Fahrzeuge werden
+  // ausgeschlossen, damit ein drittes Fahrzeug nicht versehentlich einen
+  // schon zugeordneten Slot "stiehlt".
+  function attemptCorrelation() {
+    const assignedVehicles = new Set(slotVehicle.values());
+    const freeSlots = [...recentWallboxOpen].filter((i) => !slotVehicle.has(i));
+    const freeVehicles = [...recentVehicleOpen].filter((v) => !assignedVehicles.has(v));
+
+    if (freeSlots.length === 1 && freeVehicles.length === 1) {
+      const idx = freeSlots[0], vehicleId = freeVehicles[0];
+      slotVehicle.set(idx, vehicleId);
+      recentWallboxOpen.delete(idx);
+      recentVehicleOpen.delete(vehicleId);
+      clearTimeout(wallboxTimers.get(idx));
+      clearTimeout(vehicleTimers.get(vehicleId));
+      console.log(`[wallbox] Slot ${idx + 1} <-> Fahrzeug "${vehicleId}" automatisch zugeordnet (Zeit-Korrelation)`);
+      persistWallboxState();
+      publishSlot(idx);
+    } else if (freeSlots.length > 1 || freeVehicles.length > 1) {
+      console.warn(`[wallbox] Zeit-Korrelation mehrdeutig (${freeSlots.length} Wallbox(en)/${freeVehicles.length} Fahrzeug(e) gleichzeitig verbunden) — keine automatische Zuordnung`);
+    }
+  }
+
+  function openWallboxWindow(idx) {
+    recentWallboxOpen.add(idx);
+    clearTimeout(wallboxTimers.get(idx));
+    wallboxTimers.set(idx, setTimeout(() => recentWallboxOpen.delete(idx), WALLBOX_MATCH_WINDOW_MS));
+    attemptCorrelation();
+  }
+  function openVehicleWindow(vehicleId) {
+    recentVehicleOpen.add(vehicleId);
+    clearTimeout(vehicleTimers.get(vehicleId));
+    vehicleTimers.set(vehicleId, setTimeout(() => recentVehicleOpen.delete(vehicleId), WALLBOX_MATCH_WINDOW_MS));
+    attemptCorrelation();
+  }
+
+  function clearSlotVehicle(idx, reason) {
+    if (!slotVehicle.has(idx)) return;
+    console.log(`[wallbox] Slot ${idx + 1}: Fahrzeug-Zuordnung aufgehoben (${reason})`);
+    slotVehicle.delete(idx);
+    persistWallboxState();
+    publishSlot(idx);
+  }
+
+  mqttClient.on('connect', () => {
+    for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) {
+      const slot = slotState[i].slot;
+      if (!slot || !slot.easee_charger_id) continue;
+      const base = easeePrefix + slot.easee_charger_id + '/state/';
+      for (const f of ['opmode', 'pilot_mode', 'power_kw', 'cable_locked', 'error_code']) {
+        mqttClient.subscribe(base + f, { qos: 0 });
+      }
+      mqttClient.subscribe(`mirai/wallbox/${i + 1}/cmd/+`, { qos: 0 });
+    }
+    for (const vehicleId of vehicles) {
+      const base = polestarPrefix + vehicleId + '/';
+      for (const f of [
+        'battery/charge_level', 'battery/range_km',
+        'battery/charging_status_name', 'battery/charger_connection_status_name',
+        'battery/power_watts', 'info/vin', 'info/image_url',
+      ]) {
+        mqttClient.subscribe(base + f, { qos: 0 });
+      }
+    }
+    console.log(`[wallbox] ${wb.slots.filter(Boolean).length} Wallbox(en), ${vehicles.length} Fahrzeug(e) zur Korrelation abonniert`);
+    for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) if (slotState[i].slot) publishSlot(i);
+  });
+
+  mqttClient.on('message', (topic, message) => {
+    const payload = message.toString();
+
+    // Easee-Wallbox-States
+    for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) {
+      const slot = slotState[i].slot;
+      if (!slot || !slot.easee_charger_id) continue;
+      const base = easeePrefix + slot.easee_charger_id + '/state/';
+      if (!topic.startsWith(base)) continue;
+      const field = topic.substring(base.length);
+      const s = slotState[i];
+      if (field === 'pilot_mode') {
+        const wasConnected = !!s.pilotMode && s.pilotMode !== 'A';
+        s.pilotMode = payload;
+        const nowConnected = payload !== 'A';
+        if (!wasConnected && nowConnected) openWallboxWindow(i);
+        else if (wasConnected && !nowConnected) clearSlotVehicle(i, 'Wallbox getrennt');
+      } else if (field === 'power_kw') {
+        s.powerKw = parseFloat(payload) || 0;
+      } else if (field !== 'cable_locked' && field !== 'error_code') {
+        return; // opmode roh nicht separat gebraucht (pilot_mode reicht als Signal)
+      }
+      publishSlot(i);
+      return;
+    }
+
+    // Polestar-Fahrzeugdaten — werden fuer ALLE konfigurierten Fahrzeuge
+    // beobachtet, auch wenn gerade keinem Slot zugeordnet (Grundlage der
+    // Zeit-Korrelation oben).
+    for (const vehicleId of vehicles) {
+      const base = polestarPrefix + vehicleId + '/';
+      if (!topic.startsWith(base)) continue;
+      const field = topic.substring(base.length);
+      const v = vehicleState.get(vehicleId) || {};
+      vehicleState.set(vehicleId, v);
+      let touchesImage = false;
+      if (field === 'battery/charge_level') v.socPct = parseFloat(payload);
+      else if (field === 'battery/range_km') v.rangeKm = parseFloat(payload);
+      else if (field === 'battery/charging_status_name') v.chargingStatusName = payload;
+      else if (field === 'battery/power_watts') v.powerWatts = parseFloat(payload);
+      else if (field === 'info/vin') v.vin = payload;
+      else if (field === 'info/image_url') { v.imageUrl = payload; touchesImage = true; }
+      else if (field === 'battery/charger_connection_status_name') {
+        const was = v.connStatus;
+        v.connStatus = payload;
+        if (was !== 'CONNECTED' && payload === 'CONNECTED') {
+          openVehicleWindow(vehicleId);
+        } else if (was === 'CONNECTED' && payload !== 'CONNECTED') {
+          for (const [idx, vid] of slotVehicle.entries()) {
+            if (vid === vehicleId) clearSlotVehicle(idx, `Fahrzeug "${vehicleId}" getrennt`);
+          }
+        }
+      } else {
+        return;
+      }
+      if (touchesImage) persistWallboxState();
+      for (const [idx, vid] of slotVehicle.entries()) if (vid === vehicleId) publishSlot(idx);
+      return;
+    }
+
+    // Panel-Kommandos: mirai/wallbox/<n>/cmd/<action>
+    const cmdMatch = topic.match(/^mirai\/wallbox\/([1-3])\/cmd\/([a-z_]+)$/);
+    if (!cmdMatch) return;
+    const idx = Number(cmdMatch[1]) - 1;
+    const action = cmdMatch[2];
+    const slot = slotState[idx].slot;
+    if (!slot || !slot.easee_charger_id) {
+      console.warn(`[wallbox] cmd '${action}' für Slot ${idx + 1} ignoriert — keine Wallbox konfiguriert`);
+      return;
+    }
+    if (action === 'start' || action === 'stop') {
+      mqttClient.publish(`${easeePrefix}${slot.easee_charger_id}/cmd/${action}`, payload || '1', { qos: 1 });
+      return;
+    }
+    if (action === 'target_soc' || action === 'amp_limit' || action === 'charge_now' || action === 'charge_stop') {
+      const vehicleId = slotVehicle.get(idx);
+      if (!vehicleId) {
+        console.warn(`[wallbox] cmd '${action}' für Slot ${idx + 1} ignoriert — kein Fahrzeug zugeordnet (Sonderladung braucht ein per Zeit-Korrelation erkanntes Polestar-Fahrzeug)`);
+        return;
+      }
+      mqttClient.publish(`${polestarPrefix}${vehicleId}/cmd/${action}`, payload, { qos: 1 });
+      return;
+    }
+    console.warn(`[wallbox] Unbekannter cmd '${action}' für Slot ${idx + 1} ignoriert`);
+  });
+}
+
 // ── Loxone Binary-Protokoll: UUID aus 16 Bytes rekonstruieren ──
 // Loxone speichert UUIDs als: D1(4 Byte LE) + D2(2 Byte LE) + D3(2 Byte LE) + D4(8 Byte BE)
 // Beispiel: "1236c0e4-0251-4285-ffff825f2d0084ef"
@@ -861,6 +1139,11 @@ async function main() {
   // Struktur, registriert bei Bedarf einen eigenen periodischen Publish,
   // no-op falls kein Panel "time_sync" konfiguriert hat. Siehe setupTimeSync().
   setupTimeSync(cfg, mqttClient);
+
+  // Wallbox/EV-Laden (Easee + Polestar) — ebenfalls unabhängig von der
+  // Loxone-Struktur, no-op falls kein cfg.wallbox konfiguriert ist.
+  // Siehe setupWallbox().
+  setupWallbox(cfg, mqttClient);
 
   // Abo (neu) setzen bei jedem (Re-)Connect — clean:true, Session-State geht
   // beim Reconnect verloren. Siehe subscribeLoxCmd() weiter oben.

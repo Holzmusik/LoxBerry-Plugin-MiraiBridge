@@ -2,6 +2,33 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-17
+
+### Added
+- **Wallbox/EV-Laden-Widget (Vorbereitung)**: neue, panel- und
+  raumunabhängige Konfiguration für bis zu 3 Wallbox-Slots
+  (`cfg.wallbox`), analog zu den bereits bestehenden "Globalen Werten"
+  (Wetter) — keine Loxone-Raum-Zuordnung nötig, da Easee-/Polestar-Daten
+  nicht aus der Loxone-Struktur stammen. Neue "Wallbox"-Karte in den
+  Einstellungen (Easee-Charger-ID + Bezeichnung pro Slot, Polestar-
+  Fahrzeug-IDs, optionales Fallback-Foto-Upload pro Slot).
+- Automatische Fahrzeug-Zuordnung per Zeit-Korrelation: verbindet sich
+  eine Wallbox UND wechselt innerhalb von 120s genau ein konfiguriertes
+  Polestar-Fahrzeug auf "Stecker verbunden", wird die Zuordnung
+  automatisch erkannt (kein Easee-API-Feld dafür vorhanden — recherchiert,
+  siehe README). Bei Mehrdeutigkeit (z.B. beide Autos gleichzeitig)
+  erfolgt bewusst KEINE automatische Zuordnung.
+- Neuer Bild-Endpunkt `wallbox_image.php` — liefert das Foto des gerade
+  zugeordneten Fahrzeugs (über den bereits gehärteten `cover_proxy.php`
+  bezogen, keine doppelte SSRF-Schutzlogik) oder das hochgeladene
+  Fallback-Bild.
+- Neue Topics `mirai/wallbox/<1-3>/state/*` (Status) und
+  `mirai/wallbox/<1-3>/cmd/*` (Start/Stop/Sonderladung) für die
+  MiraiPanel-LCD-Firmware (siehe deren eigenen Änderungen).
+
+**Hinweis:** Noch nicht auf Hardware getestet — dieser Build dient dem
+ersten Funktionstest.
+
 ## [Unreleased] - 2026-12-15 (Nachtrag)
 
 ### Fix

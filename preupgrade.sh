@@ -33,7 +33,14 @@ DATADIR="$LBHOMEDIR/data/plugins/$PFOLDER"
 BACKUP_DIR="/tmp/miraibridge-preupgrade-backup"
 
 mkdir -p "$BACKUP_DIR"
+# 700: das Backup enthaelt auch den privaten Schluessel des WSS-Proxys.
+chmod 700 "$BACKUP_DIR"
 [ -f "$CFGDIR/bridge.json" ] && cp -a "$CFGDIR/bridge.json" "$BACKUP_DIR/bridge.json"
 [ -f "$DATADIR/mqtt-ca.crt" ] && cp -a "$DATADIR/mqtt-ca.crt" "$BACKUP_DIR/mqtt-ca.crt"
+# Selbstsigniertes Zertifikat des Babyfon-WSS-Proxys (bin/bridge.js
+# ensureProxyCert()) - ginge sonst bei jedem Update verloren, die Bridge
+# erzeugt dann ein neues und Browser/Babyfon-App zeigen erneut die
+# Zertifikatswarnung (2026-12-29 beim Update auf beta.39 gesehen).
+[ -d "$DATADIR/ssl" ] && cp -a "$DATADIR/ssl" "$BACKUP_DIR/ssl"
 
 exit 0

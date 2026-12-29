@@ -30,6 +30,11 @@ Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
   verworfen und geloggt.
 - `send_topics`: Jalousie-Debug-Ausgabe meldete immer "nicht gefunden"
   (`$controls` war dort nicht gesetzt).
+- **Babyfon-WSS-Zertifikat überlebt jetzt Updates**: `data/plugins/
+  miraibridge/ssl/` wurde wie `mqtt-ca.crt` bei jedem Update gelöscht, die
+  Bridge erzeugte ein neues selbstsigniertes Zertifikat und Browser/
+  Babyfon-App zeigten erneut die Zertifikatswarnung. `preupgrade.sh`/
+  `postroot.sh` sichern und restaurieren den Ordner jetzt mit.
 
 ## [Unreleased] - 2026-12-17
 

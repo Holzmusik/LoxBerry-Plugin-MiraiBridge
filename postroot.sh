@@ -36,6 +36,13 @@ if [ -f "$BACKUP_DIR/mqtt-ca.crt" ]; then
   cp -a "$BACKUP_DIR/mqtt-ca.crt" "$RESOLVED_PDATA/mqtt-ca.crt"
   echo "mqtt-ca.crt aus Preupgrade-Backup wiederhergestellt"
 fi
+# WSS-Proxy-Zertifikat (siehe preupgrade.sh) - vorher leeren, sonst landet
+# eine Kopie als ssl/ssl, falls der Ordner schon existiert.
+if [ -d "$BACKUP_DIR/ssl" ]; then
+  rm -rf "$RESOLVED_PDATA/ssl"
+  cp -a "$BACKUP_DIR/ssl" "$RESOLVED_PDATA/ssl"
+  echo "WSS-Proxy-Zertifikat aus Preupgrade-Backup wiederhergestellt"
+fi
 rm -rf "$BACKUP_DIR"
 
 # Default-Config anlegen, falls noch keine existiert (echte Erstinstallation;

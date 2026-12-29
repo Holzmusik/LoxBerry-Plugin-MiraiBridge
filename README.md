@@ -38,10 +38,8 @@ HTTP (`:7090`), unabhängig davon, ob dahinter ein echter Audioserver oder
 Sonn Core (das gegenüber dem Miniserver einen vollwertigen AudioZoneV2
 emuliert) steckt — beide sprechen dasselbe Protokoll auf denselben Ports.
 
-**Stand 2026-09:** verifiziert gegen Sonn Cores Emulation; gegen echte
-Loxone-Audioserver-Hardware noch nicht getestet (keine Testhardware
-verfügbar) — sollte nach aktuellem Kenntnisstand identisch funktionieren,
-ist aber noch nicht bestätigt.
+Verifiziert gegen Sonn Cores Emulation und gegen einen echten
+Loxone-Audioserver.
 
 ## Zeitsynchronisation fürs Panel
 

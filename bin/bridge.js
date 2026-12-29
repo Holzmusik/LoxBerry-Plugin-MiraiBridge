@@ -69,6 +69,7 @@ function loadConfig() {
 }
 
 const cfg = loadConfig();
+const { setupCustomTopics } = require('./custom_topics');
 
 // ── Miniserver- und MQTT-Zugangsdaten aus der LoxBerry-Systemkonfiguration ──
 // Das Plugin speichert nur die Miniserver-Nummer (msno); Host/User/Pass für
@@ -462,8 +463,26 @@ function setupAudioZones(cfg, mqttClient) {
     // Deshalb hier zusätzlich pro Feld gegen den zuletzt publizierten Wert
     // vergleichen — nur Elapsed/Duration ticken bewusst immer mit.
     let lastPublished = {};
+    // Letzter Zonen-Zustand, auch ohne Broker gemerkt (gleiches Problem wie
+    // bei publishState(): eine Änderung während eines MQTT-Aussetzers käme
+    // sonst nie an, z.B. Pause - danach tickt nichts mehr nach).
+    let lastZoneState = null;
     client.on('zone', (pid, state) => {
-      if (String(pid) !== String(zoneNum) || !mqttClient.connected) return;
+      if (String(pid) !== String(zoneNum)) return;
+      lastZoneState = state;
+      if (!mqttClient.connected) return;
+      publishZone(state);
+    });
+    mqttClient.on('connect', () => {
+      lastPublished = {};
+      if (client.connected && lastZoneState) {
+        publishZone(lastZoneState);
+      } else if (!client.connected) {
+        lastPublished.online = '0';
+        mqttClient.publish(`${topicBase}/server/online`, '0', { qos: 0, retain: true });
+      }
+    });
+    function publishZone(state) {
       const publishIfChanged = (key, topic, value, retain = true) => {
         if (lastPublished[key] === value) return;
         lastPublished[key] = value;
@@ -505,7 +524,7 @@ function setupAudioZones(cfg, mqttClient) {
       // real hoch) — Firmware erwartet "position", nicht "elapsed" (siehe
       // mqtt_router.yaml topic==base+"/position" — Fortschrittsbalken).
       mqttClient.publish(`${topicBase}/position`, String(state.time), { qos: 0, retain: false });
-    });
+    }
 
     // Eigenes Online/Offline-Signal statt des bisherigen Topic_AudioPrefix-
     // Wegs (den nur Sonn Cores natives Publishing bedient hatte — unsere
@@ -606,9 +625,14 @@ function setupAudioZones(cfg, mqttClient) {
   // vol_down — "von Sonn Core dokumentierte MQTT-Transportbefehle") — hier
   // 1:1 auf die klassische Port-7090-Route gemappt statt auf Sonn Cores
   // eigenes MQTT-Handling.
-  mqttClient.on('message', (topic, message) => {
+  mqttClient.on('message', (topic, message, packet) => {
     const zone = zones.find((z) => topic.startsWith(`${z.topicBase}/set/`));
     if (!zone) return;
+    // Ein retained /set/ würde nach jedem (Re-)Connect erneut ausgeführt.
+    if (packet && packet.retain) {
+      console.warn(`[audio] Retained-Befehl ignoriert: ${topic}`);
+      return;
+    }
     const sub = topic.substring(`${zone.topicBase}/set/`.length);
     const payload = message.toString();
     let cmdPath;
@@ -870,7 +894,7 @@ function setupWallbox(cfg, mqttClient) {
     for (let i = 0; i < WALLBOX_SLOT_COUNT; i++) if (slotState[i].slot) publishSlot(i);
   });
 
-  mqttClient.on('message', (topic, message) => {
+  mqttClient.on('message', (topic, message, packet) => {
     const payload = message.toString();
 
     // Easee-Wallbox-States
@@ -933,6 +957,12 @@ function setupWallbox(cfg, mqttClient) {
     // Panel-Kommandos: mirai/wallbox/<n>/cmd/<action>
     const cmdMatch = topic.match(/^mirai\/wallbox\/([1-3])\/cmd\/([a-z_]+)$/);
     if (!cmdMatch) return;
+    // Nur bei Kommandos: die Easee-/Polestar-States oben sind absichtlich
+    // retained und müssen weiter ausgewertet werden.
+    if (packet && packet.retain) {
+      console.warn(`[wallbox] Retained-Befehl ignoriert: ${topic}`);
+      return;
+    }
     const idx = Number(cmdMatch[1]) - 1;
     const action = cmdMatch[2];
     const slot = slotState[idx].slot;
@@ -1083,6 +1113,7 @@ async function main() {
   const BRIDGE_STATUS_TOPIC    = 'mirai/bridge/status';
   const BRIDGE_HEARTBEAT_TOPIC = 'mirai/bridge/heartbeat';
   const BRIDGE_HEARTBEAT_INTERVAL_MS = 60000;
+  const CA_RETRY_MS = 30000;
 
   const mqttOpts = {
     host:     mqttConn.host,
@@ -1094,26 +1125,38 @@ async function main() {
     reconnectPeriod: 5000,
     will: { topic: BRIDGE_STATUS_TOPIC, payload: 'offline', qos: 1, retain: true },
   };
+  // Ein fehlendes/nicht lesbares Zertifikat (z.B. nach dem data/plugins/-
+  // Verlust bei einem Update, siehe preupgrade.sh/postroot.sh) darf weder
+  // die ganze Bridge abstürzen lassen (die Miniserver-Verbindung ist davon
+  // unabhängig) noch auf Klartext zurückfallen: das CONNECT-Paket enthält
+  // Benutzer und Passwort und ginge sonst offen über die Leitung, auch wenn
+  // der Broker danach ablehnt. Deshalb TLS-Optionen immer setzen, ohne
+  // Zertifikat gar nicht verbinden und regelmäßig erneut nach der Datei
+  // suchen.
+  let caMissing = false;
   if (mqttConn.tls) {
-    // 2026-12-15 auf Hardware gefunden: ein fehlendes/nicht lesbares
-    // Zertifikat (z.B. durch den data/plugins/-Verlust bei einem Update,
-    // siehe preupgrade.sh/postroot.sh) liess bridge.js hier ungefangen
-    // abstuerzen - das toetet dann auch die komplett MQTT-unabhaengige
-    // Miniserver-WS-Verbindung mit, obwohl nur der Broker-TLS-Teil betroffen
-    // waere. Jetzt: laut loggen und mit Klartext-Optionen weitermachen -
-    // der Verbindungsversuch schlaegt dann zwar fehl (TLS-Broker nimmt kein
-    // Klartext an), aber als normaler, sichtbarer Reconnect-Loop statt als
-    // Totalausfall der ganzen Bridge.
+    mqttOpts.protocol = 'mqtts';
+    mqttOpts.rejectUnauthorized = true;
+    mqttOpts.minVersion = 'TLSv1.2';
     try {
       mqttOpts.ca = fs.readFileSync(mqttConn.caFile);
-      mqttOpts.protocol = 'mqtts';
-      mqttOpts.rejectUnauthorized = true;
-      mqttOpts.minVersion = 'TLSv1.2';
     } catch (e) {
-      console.error(`[mqtt] TLS aktiviert, aber CA-Zertifikat nicht lesbar (${mqttConn.caFile}): ${e.message} — bitte Zertifikat in der MiraiBridge-Weboberfläche neu hochladen. Verbindungsversuch läuft vorerst ohne TLS weiter (wird vom Broker abgelehnt).`);
+      caMissing = true;
+      mqttOpts.manualConnect = true;
+      console.error(`[mqtt] TLS aktiviert, aber CA-Zertifikat nicht lesbar (${mqttConn.caFile}): ${e.message} — keine Broker-Verbindung, bis das Zertifikat in der MiraiBridge-Weboberfläche hochgeladen ist (Prüfung alle ${CA_RETRY_MS / 1000}s). Die Miniserver-Verbindung läuft weiter.`);
     }
   }
   mqttClient = mqtt.connect(mqttOpts);
+  if (caMissing) {
+    const caTimer = setInterval(() => {
+      let ca;
+      try { ca = fs.readFileSync(mqttConn.caFile); } catch (_) { return; }
+      clearInterval(caTimer);
+      mqttClient.options.ca = ca;
+      console.log('[mqtt] CA-Zertifikat gefunden, verbinde mit Broker');
+      if (!mqttClient.connected && !mqttClient.reconnecting) mqttClient.connect();
+    }, CA_RETRY_MS);
+  }
 
   // Herzschlag (Unix-Zeit, NICHT retained — ein alter Wert darf nach einem
   // Absturz nicht wie ein Lebenszeichen aussehen, siehe EaseeMQTT-Plugin).
@@ -1145,12 +1188,16 @@ async function main() {
   // Siehe setupWallbox().
   setupWallbox(cfg, mqttClient);
 
+  // Freie Weiterleitungen (cfg.custom_topics), siehe custom_topics.js.
+  const customTopics = setupCustomTopics(cfg, mqttClient, sendToLoxone);
+
   // Abo (neu) setzen bei jedem (Re-)Connect — clean:true, Session-State geht
   // beim Reconnect verloren. Siehe subscribeLoxCmd() weiter oben.
   mqttClient.on('connect', () => {
     console.log('[mqtt] Verbunden mit Broker');
     mqttClient.publish(BRIDGE_STATUS_TOPIC, 'online', { qos: 1, retain: true });
     subscribeLoxCmd();
+    republishStates();
     publishBridgeHeartbeat();
   });
 
@@ -1158,12 +1205,17 @@ async function main() {
   // sleep_cmd_uuid) konfiguriert sind, dürfen etwas schalten (cmdAllowlist,
   // siehe buildCommandAllowlist()) - jeder MQTT-Client am Broker könnte
   // sonst beliebige Loxone-UUIDs mit den Admin-Rechten der Bridge schalten.
-  mqttClient.on('message', (topic, message) => {
+  mqttClient.on('message', (topic, message, packet) => {
     // Audio-Topics (mirai/audio/...) behandelt setupAudioZones() selbst.
     if (!topic.startsWith('mirai/lox/')) return;
     const cmdMatch = topic.match(/^mirai\/lox\/([^/]+)\/([^/]+)\/cmd$/);
     if (!cmdMatch) {
       console.warn(`[cmd] Unerwartetes Topic ignoriert: ${topic}`);
+      return;
+    }
+    // Ein retained /cmd würde nach jedem (Re-)Connect erneut schalten.
+    if (packet && packet.retain) {
+      console.warn(`[cmd] Retained-Befehl ignoriert: ${topic} = ${message.toString().substring(0, 40)}`);
       return;
     }
     if (cmdMatch[1] !== msSerial) {
@@ -1183,9 +1235,20 @@ async function main() {
   // 'crypto' nötig.
 
   const publishedOnce = new Set();
+  // Letzter Wert je State-UUID, auch ohne Broker-Verbindung gemerkt: sonst
+  // ginge eine Loxone-Änderung während eines MQTT-Aussetzers verloren und am
+  // Broker bliebe der alte retained-Wert stehen. republishStates() schickt
+  // beim (Re-)Connect alles erneut.
+  const lastStateValue = new Map();
+  function republishStates() {
+    for (const [key, value] of lastStateValue) {
+      if (stateFilter.has(key)) mqttClient.publish(`mirai/lox/${msSerial}/${key}`, value, { qos: 0, retain: true });
+    }
+  }
   function publishState(uuid, value) {
     const key = uuid.toLowerCase();
     if (!stateFilter.has(key)) return;
+    lastStateValue.set(key, String(value));
     if (!mqttClient.connected) return;
     const topic = `mirai/lox/${msSerial}/${key}`;
     mqttClient.publish(topic, String(value), { qos: 0, retain: true });
@@ -1274,6 +1337,7 @@ async function main() {
       if (logLevel.enabled(logLevel.DEBUG)) console.log(`[latenz] ${key}: ${Date.now() - sentAt}ms (MQTT-Befehl → Loxone-Rückmeldung)`);
     }
     publishState(uuid, value);
+    customTopics.onLoxUpdate(uuid, value);
   }
 
   loxApi.on('update_event_value', (uuid, value) => handleLoxUpdate(uuid, value));

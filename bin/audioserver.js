@@ -68,6 +68,11 @@ class AudioserverClient extends EventEmitter {
     ws.on('close', () => {
       if (this.closed) return;
       this.connected = false;
+      // Sonst unterdrückt der Dedup in _handleEvent() nach dem Reconnect das
+      // Erst-Ereignis einer unveränderten (z.B. pausierten) Zone - bridge.js
+      // setzt server/online dann nie wieder auf 1. getKnownZones() ist
+      // dadurch während der Trennung leer, was zum Zustand passt.
+      this._lastState.clear();
       this.emit('close');
       console.warn(`[audioserver] ${this.host}: Verbindung getrennt, reconnect in ${RECONNECT_DELAY_MS}ms`);
       setTimeout(() => this._connect(), RECONNECT_DELAY_MS);

@@ -556,6 +556,15 @@ body.theme-glass-disabled .mp-app {
         </div>
       </div>
     </div>
+    <div class="card">
+      <div class="card-title">Freie Weiterleitungen</div>
+      <div style="font-size:12px;color:var(--txt2);margin-bottom:12px;">
+        Verbindet einzelne MQTT-Topics direkt mit Loxone, z.B. für Geräte, die bisher lox2mqtt brauchten.
+        Eine Zeile je Eintrag: Name | Richtung (to_mqtt oder to_lox) | Topic | UUID | Typ (number oder text)
+      </div>
+      <textarea id="custom-topics" rows="12" spellcheck="false" wrap="off"
+        style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;"></textarea>
+    </div>
     <div class="btn-group">
       <button class="btn btn-primary" onclick="saveSettings()">Speichern</button>
       <button class="btn btn-secondary" onclick="testLoxone()">Loxone testen</button>
@@ -839,6 +848,35 @@ function renderWallboxSlots() {
   el.innerHTML = html;
 }
 
+// ── Freie Weiterleitungen (Ersatz für lox2mqtt) ──────────────────
+// Eine Zeile je Eintrag: Name | Richtung | Topic | UUID | Typ
+function customTopicsToText(list) {
+  return (list || []).map(e =>
+    [e.name || '', e.direction, e.topic, e.uuid, e.type || 'number'].join(' | ')).join('\n');
+}
+
+function parseCustomTopics(text) {
+  const out = [];
+  const topics = new Set();
+  text.split('\n').forEach((line, i) => {
+    if (!line.trim()) return;
+    const fail = msg => { throw new Error(`Weiterleitung Zeile ${i + 1}: ${msg}`); };
+    const p = line.split('|').map(s => s.trim());
+    if (p.length !== 5) fail('genau 5 Felder erwartet');
+    const [name, direction, topic, uuidRaw, type] = p;
+    const uuid = uuidRaw.toLowerCase();
+    if (!['to_mqtt', 'to_lox'].includes(direction)) fail('Richtung muss to_mqtt oder to_lox sein');
+    if (!topic || /[+#\s]/.test(topic)) fail('Topic ungültig');
+    if (topic.startsWith('mirai/')) fail('Topics unter mirai/ sind reserviert');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{16}$/.test(uuid)) fail('UUID ungültig');
+    if (!['number', 'text'].includes(type)) fail('Typ muss number oder text sein');
+    if (topics.has(topic)) fail('Topic doppelt');
+    topics.add(topic);
+    out.push({ name, direction, topic, uuid, type });
+  });
+  return out;
+}
+
 async function loadSettings() {
   try {
     renderWallboxSlots(); // idempotent — baut die 3 Slot-Zeilen vor dem Befüllen unten neu auf
@@ -866,6 +904,8 @@ async function loadSettings() {
     document.getElementById('mqtt-tls-enabled').checked = !!m.tls;
     document.getElementById('mqtt-tls-port').value = m.port || '';
     document.getElementById('mqtt-ca-status').textContent = cfg.mqtt_ca_present ? 'vorhanden ✓' : 'nicht hinterlegt';
+
+    document.getElementById('custom-topics').value = customTopicsToText(cfg.custom_topics);
 
     // Wallbox / EV-Laden (2026-12-17) — siehe bin/bridge.js setupWallbox().
     const wb = cfg.wallbox || {};
@@ -928,6 +968,13 @@ async function loadMiniserverSelect(selectedMsno) {
 }
 
 async function saveSettings() {
+  // Zuerst prüfen: bei einem Fehler wird nichts gespeichert.
+  let customTopicsParsed;
+  try {
+    customTopicsParsed = parseCustomTopics(document.getElementById('custom-topics').value);
+  } catch(e) { toast(e.message, 'err'); return; }
+  cfg.custom_topics = customTopicsParsed;
+
   cfg.loxone = {
     msno: parseInt(document.getElementById('s-lox-msno').value) || null,
   };

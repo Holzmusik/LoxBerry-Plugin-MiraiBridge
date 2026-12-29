@@ -93,6 +93,20 @@ function miniserver_conn($msno) {
     ];
 }
 
+// TLS für mosquitto_pub/-sub, gleiche Regeln wie loadMqttConn() in
+// bin/bridge.js: bei cfg.mqtt.tls eigener Port (sonst 8883 statt 1883) und
+// das hochgeladene CA-Zertifikat. Ohne Zertifikat false statt Rückfall auf
+// den Klartext-Port - Benutzer/Passwort gingen sonst offen über die Leitung.
+function mqtt_tls_args(&$port) {
+    global $CFG_FILE, $MQTT_CA_FILE;
+    $m = cfg_load($CFG_FILE)['mqtt'] ?? [];
+    if (empty($m['tls'])) return '';
+    if (!empty($m['port'])) $port = intval($m['port']);
+    elseif ($port === 1883) $port = 8883;
+    if (!is_readable($MQTT_CA_FILE) || filesize($MQTT_CA_FILE) === 0) return false;
+    return '--cafile ' . escapeshellarg($MQTT_CA_FILE);
+}
+
 // Hilfsfunktion: MQTT-Nachricht per mosquitto_pub publishen.
 // loxberry_io.php bietet kein mqtt_publish() in PHP — daher Shell-Aufruf.
 function mqtt_pub($topic, $payload, $retain = false) {
@@ -104,10 +118,15 @@ function mqtt_pub($topic, $payload, $retain = false) {
         return false;
     }
     $port    = intval($mqtt['brokerport'] ?: 1883);
+    $tlsArg  = mqtt_tls_args($port);
+    if ($tlsArg === false) {
+        $log->ERR('mqtt_pub: TLS aktiviert, aber kein CA-Zertifikat hinterlegt');
+        return false;
+    }
     $userArg = !empty($mqtt['brokeruser']) ? '-u ' . escapeshellarg($mqtt['brokeruser']) : '';
     $passArg = !empty($mqtt['brokerpass']) ? '-P ' . escapeshellarg($mqtt['brokerpass']) : '';
     $retArg  = $retain ? '-r' : '';
-    $cmd = "mosquitto_pub -h " . escapeshellarg($host) . " -p {$port} {$userArg} {$passArg} {$retArg}"
+    $cmd = "mosquitto_pub -h " . escapeshellarg($host) . " -p {$port} {$tlsArg} {$userArg} {$passArg} {$retArg}"
          . " -t " . escapeshellarg($topic)
          . " -m " . escapeshellarg($payload)
          . " 2>&1";
@@ -140,9 +159,14 @@ function scan_mqtt_devices() {
     }
     $host    = escapeshellarg($host);
     $port    = intval($mqtt['brokerport'] ?: 1883);
+    $tlsArg  = mqtt_tls_args($port);
+    if ($tlsArg === false) {
+        $log->ERR('scan_panels: TLS aktiviert, aber kein CA-Zertifikat hinterlegt');
+        return ['_error' => 'TLS aktiviert, aber kein CA-Zertifikat hinterlegt'];
+    }
     $userArg = !empty($mqtt['brokeruser']) ? '-u ' . escapeshellarg($mqtt['brokeruser']) : '';
     $passArg = !empty($mqtt['brokerpass']) ? '-P ' . escapeshellarg($mqtt['brokerpass']) : '';
-    $cmd = "timeout 5 mosquitto_sub -h {$host} -p {$port} {$userArg} {$passArg} -t 'mirai/+/ip' -t 'mirai/+/status' -v 2>&1";
+    $cmd = "timeout 5 mosquitto_sub -h {$host} -p {$port} {$tlsArg} {$userArg} {$passArg} -t 'mirai/+/ip' -t 'mirai/+/status' -v 2>&1";
     // Sicherheitsreview 2026-12-03 (M4): $cmd NICHT loggen - enthaelt das
     // MQTT-Broker-Passwort im Klartext (-P ...), landet sonst dauerhaft in
     // api.log. Host/Port reichen zur Diagnose, falls der Scan leer bleibt.
@@ -579,6 +603,7 @@ switch ($action) {
             if ($result === false) err('MQTT-Publish fehlgeschlagen (mosquitto_pub erreichbar?)', 400, 'ERR');
         }
         // Debug: Jalousie-Lookup nachvollziehen
+        $controls = $loxStructure['controls'] ?? [];
         $debug_jalousie = [];
         foreach (($panel['controls'] ?? []) as $uuid => $mapping) {
             if (($mapping['type'] ?? '') === 'Jalousie') {

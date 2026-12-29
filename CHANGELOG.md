@@ -2,6 +2,35 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-29
+
+### Added
+- **Freie Weiterleitungen** (`cfg.custom_topics`, `bin/custom_topics.js`):
+  einzelne MQTT-Topics direkt mit Loxone-UUIDs verbinden, in beide
+  Richtungen — Ersatz für lox2mqtt bei Geräten mit fest einkompilierten
+  Topics. Neue Karte "Freie Weiterleitungen" in den Einstellungen.
+
+### Fix
+- **Werte nach MQTT-Aussetzer**: Loxone-Zustände und Audiozonen-Status, die
+  ohne Broker-Verbindung eintrafen, gingen verloren (am Broker blieb der
+  alte retained-Wert stehen). Jetzt gemerkt und beim (Re-)Connect erneut
+  publiziert.
+- **Audiozone blieb nach Reconnect offline**: bei unveränderter (z.B.
+  pausierter) Zone unterdrückte der Dedup in `audioserver.js` das
+  Erst-Ereignis, `server/online` blieb auf `0`.
+- **Kein Klartext-Rückfall mehr bei fehlendem CA-Zertifikat** (Regression
+  aus beta.37): die Bridge baute dann eine unverschlüsselte Verbindung auf
+  und schickte Benutzer/Passwort offen. Jetzt keine Broker-Verbindung, bis
+  das Zertifikat da ist (Prüfung alle 30 s); die Miniserver-Verbindung
+  läuft weiter.
+- **"An Panel senden" und Netzwerk-Scan mit TLS**: `api.php` nutzte immer
+  den Klartext-Port. Bei aktivem TLS jetzt TLS-Port und CA-Zertifikat.
+- **Retained-Befehle**: ein retained `/cmd` (Loxone, Wallbox) oder `/set/`
+  (Audio) wurde nach jedem Reconnect erneut ausgeführt — wird jetzt
+  verworfen und geloggt.
+- `send_topics`: Jalousie-Debug-Ausgabe meldete immer "nicht gefunden"
+  (`$controls` war dort nicht gesetzt).
+
 ## [Unreleased] - 2026-12-17
 
 ### Added

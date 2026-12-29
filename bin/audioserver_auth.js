@@ -302,6 +302,7 @@ function getAudioserverControlClient(host, port, msConn) {
   let client = _controlClients.get(key);
   if (!client || client.closed) {
     client = new AudioserverControlClient(host, port, msConn);
+    client.on('error', () => {}); // schon protokolliert, darf die Bridge nicht beenden
     _controlClients.set(key, client);
   }
   return client;

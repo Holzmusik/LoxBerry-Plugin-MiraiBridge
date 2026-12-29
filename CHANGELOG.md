@@ -2,6 +2,16 @@
 
 Alle nennenswerten Änderungen an diesem Plugin werden hier festgehalten.
 
+## [Unreleased] - 2026-12-30
+
+### Fix
+- **Bridge stürzte ab, wenn der Audioserver nicht erreichbar war** (z.B.
+  während eines Audioserver-Updates): `AudioserverControlClient` löste bei
+  einem WebSocket-Fehler ein `error`-Ereignis aus, auf das niemand hörte -
+  Node beendet dann den ganzen Prozess, inklusive Miniserver- und
+  Panel-Anbindung. Der Fehler wird weiterhin protokolliert, beendet die
+  Bridge aber nicht mehr.
+
 ## [Unreleased] - 2026-12-29
 
 ### Added
